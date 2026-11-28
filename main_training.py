@@ -221,7 +221,8 @@ def run_training():
     print(f"[配置] net:     d={net.d}, h={net.h}, Nl={net.Nl}")
     print(f"[配置] train:   NS={NS}({'命令行' if NS_FROM_CLI else 'hyperpara'}),max_iter={train.max_iter}, "
           f"lr {train.lr_init}→{train.lr_final}, λ {train.diag_shift_init}→{train.diag_shift_final}")
-    print(f"[配置] 运行:    SEED={SEED}, N_ITER={N_ITER};预训练 NS_PRE={NS_PRE}, N_PRE={N_PRE};"
+    # 预训练已临时关闭(见下方 0.2),NS_PRE / N_PRE 不生效
+    print(f"[配置] 运行:    SEED={SEED}, N_ITER={N_ITER};预训练 关闭(NS_PRE={NS_PRE}, N_PRE={N_PRE} 不生效);"
           f"窗口 K_WINDOW={K_WINDOW}")
 
     # ---- 0. 初始化 ViT 模型 ----
@@ -240,8 +241,12 @@ def run_training():
     # ---- 0.2 预训练:小子空间上的子空间扩展 + SR(细节见 pre_training.py)----
     # 一轮的具体做法由本文件的 subspace_iteration 完成,作为参数传入
     # (pre_training.py 不反过来 import 本文件,避免循环导入)。
-    model = pre_train(model, ops, subspace_iteration, timers, E_REF)
+    # 【临时关闭预训练(dirty 测试,未 commit)】正式训练直接从随机初始化的网络开始,
+    # 第一次截断由未训练网络完成(相当于第 35 项的设置,但 S₀ 为窗口版)。恢复时取消下一行注释即可。
+    # model = pre_train(model, ops, subspace_iteration, timers, E_REF)
+    print("[预训练] 已关闭:正式训练从随机初始化的网络开始")
     # 正式训练重新开始:清空 CG 热启动(上一轮的解来自预训练的小子空间,不是正式训练的合理初值)
+    # 关闭预训练时 last_delta 本来就是初始的零向量,这一行无副作用,保留
     ops.last_delta = np.zeros(ops.P)
 
     # ---- 0.3 正式训练的初始子空间 ----
