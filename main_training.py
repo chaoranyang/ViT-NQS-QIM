@@ -17,9 +17,11 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
     截断依据:|ψ|² = exp(2·Re logψ),故只需按 logψ 的实部排序。
 
 整体流程:
-    0. 预训练(pre_training.py):在小子空间 NS_PRE 上用同一个 subspace_iteration 训练 N_PRE 轮,
+    0. 预训练(可选,默认关闭,命令行第 4 个参数 = 1 时开启;pre_training.py):
+       在小子空间 NS_PRE 上用同一个 subspace_iteration 训练 N_PRE 轮,
        让网络先有"物理的形状",使正式训练第一次截断不再由随机网络决定(调试日志第 35 项)。
-    1. 正式训练:子空间重新取 ini_config(NS),网络沿用预训练后的参数,lr/λ 调度从第 0 轮重新开始,
+       第 40 项起默认关闭:关闭时正式训练直接从随机初始化的网络开始。
+    1. 正式训练:子空间重新取 ini_config(NS),网络沿用(预训练后或随机初始化的)参数,lr/λ 调度从第 0 轮开始,
        跑 train.max_iter 轮。
     初始子空间 ini_config 为活性窗口小体系精确基态的 top-NS(见 config.py)。
 
@@ -27,15 +29,20 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
     正式训练每轮把 E_θ 拆成 T₁(子空间)、T₂(拟合+优化)、T₃(leak),由 diag_split.SplitDiagnostics 完成;
     公式、保存内容与文件位置见 diag_split.py 文件头。终端输出(含预训练段)同时写进 logs/ 下的 .log 文件,
     npz 只记录正式训练。
+    另存嵌入矩阵 W_embed 的快照与"哪些像素列在 S 中被点亮过"(只读,验证交接文档 38-40 第 3.4 节的
+    "深层嵌入行梯度为零"机制),npz 字段见 run_training 中 0.4 节的注释。
 
 运行方式:
-    python main_training.py              种子 0,预训练 + 正式训练跑满 train.max_iter 轮(VS Code 点运行即此)
+    python main_training.py              种子 0,无预训练,正式训练跑满 train.max_iter 轮(VS Code 点运行即此)
     python main_training.py 1            种子 1
-    python main_training.py 0 30         种子 0,正式训练只跑前 30 轮(冒烟测试;预训练仍跑满 N_PRE 轮;
-                                         lr/λ 调度仍按 train.max_iter)
+    python main_training.py 0 30         种子 0,正式训练只跑前 30 轮(冒烟测试;lr/λ 调度仍按 train.max_iter)
     python main_training.py 0 1000 512   种子 0,跑满 1000 轮,正式训练子空间 NS = 512
                                          (第 3 个参数为 NS;不传则用 hyperpara 的 train.NS。参数按位置读取,
                                           要传 NS 时前两个参数也得写上;hyperpara.py 不改,工作区保持干净,log 不带 -dirty)
+    python main_training.py 0 1000 1024 1
+                                         第 4 个参数 = 1:先预训练(NS_PRE / N_PRE 见 pre_training.py)再正式训练;
+                                         不传或 = 0:不预训练。开启预训练时结果文件名的 commit 后加 "-pre",
+                                         与无预训练的同 seed 结果区分(plot_fig2a 会把它们当作不同组)
 """
 
 import sys
@@ -56,7 +63,7 @@ from functools import lru_cache
 from vit_complex import ViTNQS                    # 复数版 ViT
 from sr_jvp import sr_update, SrOps               # 复数 SR 更新
 from func_timer import Timers
-from diag_split import SplitDiagnostics           # 误差分解诊断(只读)
+from diag_split import SplitDiagnostics, EU_EVERY # 误差分解诊断(只读);EU_EVERY 也用作 W_embed 快照间隔
 from pre_training import pre_train, NS_PRE, N_PRE  # 预训练(小 NS 上的子空间扩展 + SR)
 
 @lru_cache(maxsize=20000)  # 后期邻居变动小，命中缓存以加速
@@ -80,6 +87,18 @@ N_ITER = min(int(sys.argv[2]), train.max_iter) if len(sys.argv) > 2 else train.m
 # 论文 Fig. 2(a) 的三个 NS 是同一套配置下的三次运行,所以 NS 当作运行参数(和 SEED 一样),hyperpara.py 不改。
 NS = int(sys.argv[3]) if len(sys.argv) > 3 else train.NS
 NS_FROM_CLI = len(sys.argv) > 3            # 只用于打印配置时标注来源
+# 是否预训练:命令行第 4 个参数,1 = 开启,不传或 0 = 关闭(第 40 项起默认关闭)。
+# 做成开关而不是注释/取消注释,使"有预训练"与"无预训练"的对照能用同一份代码(同一个 commit)跑出来。
+DO_PRETRAIN = (int(sys.argv[4]) != 0) if len(sys.argv) > 4 else False
+
+# ---- 只读诊断:哪些像素列在 SR 求和域 S 中被点亮过(交接文档 38-40 第 3.4 节)----
+# 第 j 列在某轮 S_{t+1} 的任一构型、任一行出现 1,则 W_embed 第 j 行在该轮有非零梯度;
+# 若某列在全部轮次都没亮过,O_k(s) ≡ 0 ⇒ SR 的力与 S 矩阵对应行恒为 0 ⇒ 该行严格停在初值。
+# subspace_iteration 被预训练和正式训练共用,所以在这里累积能覆盖两段;run_training 在两段交界处取快照。
+# LIT_COUNT[j] = 第 j 列被点亮的轮数;LIT_PMASS[j] = 各轮"含第 j 列为 1 的构型的 |ψ|² 归一化概率之和"的最大值
+# (即 3.4.2 节 δ_j ∝ p_j/λ 中的 p_j 曾经达到的最大值)。
+LIT_COUNT = np.zeros(NL, dtype=np.int64)
+LIT_PMASS = np.zeros(NL)
 
 
 # ====================================================================
@@ -189,6 +208,13 @@ def subspace_iteration(model, S, NS_t, it, ops, timers, tag="iter"):
     model, E, info = sr_update(model, S_next, Se_idx2, x_Snext, logpsi_all,
                                it, timers=timers, ops=ops)
 
+    # ---- (6b) 只读诊断:本轮 S_next 中各像素列是否被点亮、点亮构型的概率质量(不影响训练)----
+    # lit_mask[n, j] = 第 n 个构型的 4 行中第 j 列是否有 1;p_S 为 S_next 上归一化的 |ψ|²(SR 用的同一组权重)
+    lit_mask = np.asarray(bits_se[top_idx]).any(axis=1)          # (NS_t, NL) bool
+    p_S = prob[top_idx] / prob[top_idx].sum()
+    LIT_COUNT[:] += lit_mask.any(axis=0)
+    np.maximum(LIT_PMASS, p_S @ lit_mask, out=LIT_PMASS)
+
     # ---- (7) 本轮监控:与 DMRG 参考能量 E_REF 对照 ----
     # E 已在 S_next 上求得;参数更新要到下一轮前向才生效。
     # 只打印主循环独有的量;λ / lr / N_eff / max|E_loc| / ‖δ‖/‖θ‖ / resid
@@ -209,21 +235,28 @@ def subspace_iteration(model, S, NS_t, it, ops, timers, tag="iter"):
     return model, S_next, E, info, Se_idx2, logpsi_all
 
 
+def embed_W(model):
+    """嵌入层权重 W_embed = W_re + i W_im,形状 (NL, d):第 j 行 = 第 j 列像素(链深度 j)对应的 d 维向量。只读。"""
+    return np.asarray(model.embed.W_re.value) + 1j * np.asarray(model.embed.W_im.value)
+
+
 def run_training():
     """预训练 + 正式训练(子空间展开 + 截断 + SR 参数更新)。"""
 
     start_time = time.perf_counter()
     # ---- 误差分解诊断器:放在最前面,此后的全部 print(含预训练段)同时写进 logs/ 下的 log 文件 ----
-    diag = SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF)
+    # 开启预训练时文件名 commit 后加 "-pre",与同 seed 的无预训练结果区分
+    diag = SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF,
+                            name_tag="-pre" if DO_PRETRAIN else "")
     # ---- 本次运行生效的全部配置(写进 log 开头,便于事后核对,不必再靠 commit 号去查 hyperpara.py)----
     print(f"[配置] physics: No={physics.No}, Nb={physics.Nb}, t={physics.t}, U={physics.U}, "
           f"J={physics.J}, V={physics.V}, mu={physics.mu}")
     print(f"[配置] net:     d={net.d}, h={net.h}, Nl={net.Nl}")
     print(f"[配置] train:   NS={NS}({'命令行' if NS_FROM_CLI else 'hyperpara'}),max_iter={train.max_iter}, "
           f"lr {train.lr_init}→{train.lr_final}, λ {train.diag_shift_init}→{train.diag_shift_final}")
-    # 预训练已临时关闭(见下方 0.2),NS_PRE / N_PRE 不生效
-    print(f"[配置] 运行:    SEED={SEED}, N_ITER={N_ITER};预训练 关闭(NS_PRE={NS_PRE}, N_PRE={N_PRE} 不生效);"
-          f"窗口 K_WINDOW={K_WINDOW}")
+    pre_str = (f"预训练 开启(NS_PRE={NS_PRE}, N_PRE={N_PRE})" if DO_PRETRAIN
+               else f"预训练 关闭(NS_PRE={NS_PRE}, N_PRE={N_PRE} 不生效)")
+    print(f"[配置] 运行:    SEED={SEED}, N_ITER={N_ITER};{pre_str};窗口 K_WINDOW={K_WINDOW}")
 
     # ---- 0. 初始化 ViT 模型 ----
     model = ViTNQS(d=net.d, h=net.h, Nl=net.Nl, Np=Np, NL=NL, rngs=nnx.Rngs(SEED))
@@ -241,13 +274,41 @@ def run_training():
     # ---- 0.2 预训练:小子空间上的子空间扩展 + SR(细节见 pre_training.py)----
     # 一轮的具体做法由本文件的 subspace_iteration 完成,作为参数传入
     # (pre_training.py 不反过来 import 本文件,避免循环导入)。
-    # 【临时关闭预训练(dirty 测试,未 commit)】正式训练直接从随机初始化的网络开始,
-    # 第一次截断由未训练网络完成(相当于第 35 项的设置,但 S₀ 为窗口版)。恢复时取消下一行注释即可。
-    # model = pre_train(model, ops, subspace_iteration, timers, E_REF)
-    print("[预训练] 已关闭:正式训练从随机初始化的网络开始")
+    # 关闭时(默认,第 40 项起)正式训练直接从随机初始化的网络开始,
+    # 第一次截断由未训练网络完成(相当于第 35 项的设置,但 S₀ 为窗口版)。
+    Wemb_init = embed_W(model)                      # 训练前(随机初值)的 W_embed
+    if DO_PRETRAIN:
+        model = pre_train(model, ops, subspace_iteration, timers, E_REF)
+    else:
+        print("[预训练] 已关闭:正式训练从随机初始化的网络开始")
+    # 预训练段的点亮记录单独留存(无预训练时为全 0),之后清零,只累积正式训练
+    lit_count_pre, lit_pmass_pre = LIT_COUNT.copy(), LIT_PMASS.copy()
+    LIT_COUNT[:] = 0
+    LIT_PMASS[:] = 0.0
     # 正式训练重新开始:清空 CG 热启动(上一轮的解来自预训练的小子空间,不是正式训练的合理初值)
     # 关闭预训练时 last_delta 本来就是初始的零向量,这一行无副作用,保留
     ops.last_delta = np.zeros(ops.P)
+
+    # ---- 0.4 只读诊断:W_embed 快照(验证交接文档 38-40 第 3.4 节,不影响训练)----
+    # npz 字段(随 diag 的定期存盘一起写):
+    #   Wemb_init   (NL, d) 复数  训练前(随机初值)
+    #   Wemb_start  (NL, d) 复数  正式训练开始时(= 预训练后;无预训练时与 Wemb_init 相同)
+    #   Wemb_hist   (K, NL, d)    正式训练第 it 轮 SR 更新之后的快照,it 见 Wemb_iter(每 EU_EVERY 轮 + 末轮)
+    #   lit_count_pre / lit_pmass_pre  预训练段各列被点亮的轮数 / 点亮构型概率质量的最大值
+    #   lit_count / lit_pmass          正式训练段同上
+    # 读法:‖Wemb_hist[-1][j] − Wemb_init[j]‖ 按列号 j(= 链深度)画出;
+    #       从没点亮过的列(lit_count_pre = lit_count = 0)应严格为 0。
+    Wemb_start = embed_W(model)
+    Wemb_hist, Wemb_iter = [], []
+
+    def update_wemb_record(it):
+        Wemb_hist.append(embed_W(model))
+        Wemb_iter.append(it)
+        diag.extra_arrays = dict(
+            Wemb_init=Wemb_init, Wemb_start=Wemb_start,
+            Wemb_hist=np.stack(Wemb_hist), Wemb_iter=np.asarray(Wemb_iter),
+            lit_count_pre=lit_count_pre, lit_pmass_pre=lit_pmass_pre,
+            lit_count=LIT_COUNT.copy(), lit_pmass=LIT_PMASS.copy())
 
     # ---- 0.3 正式训练的初始子空间 ----
     # S 初始为 ini_config(NS):活性窗口小体系精确基态的 top-NS(见 config.py)。
@@ -270,6 +331,10 @@ def run_training():
             diag.step(it, E, info, S_next, Se_idx2, logpsi_all, get_conn)
 
         S = S_next
+
+        # W_embed 快照:每 EU_EVERY 轮 + 末轮(此时 model 已是本轮 SR 更新之后的参数)
+        if it % EU_EVERY == 0 or it == N_ITER - 1:
+            update_wemb_record(it)
 
         if it % 100 == 0:
             timers.report(it=it)

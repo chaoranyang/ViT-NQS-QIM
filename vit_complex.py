@@ -24,8 +24,8 @@ vit_complex.py —— 复数版 ViT 神经量子态前向传播
        数值稳定只平移实部: s ← s − max_j(Re s_ij),等价于给该行所有 exp 同乘一个正实常数
        e^{-c},分子分母同步缩放,α 及其相位完全不变;不能减去复数,否则会改变相位。
 
-    3. 【复数输入的 LayerNorm】分母用"模平方平均"(正实数),除法不改变相位;
-       γ、β 为实数(Flax LayerNorm 默认 param_dtype),只缩放模长、不附加相位。输出仍是复数,不会被"压平"成实数。
+    3. 【复数 LayerNorm】分母用"模平方平均"(正实数),除法不改变相位;
+       复数 γ 恢复尺度与相位。输出仍是复数,不会被"压平"成实数。
 
     4. 【GELU】全纯 GELU: 直接作用于复数,沿复平面解析延拓
            gelu(z) = z·Φ(z),  Φ(z) = (1 + erf(z/√2))/2,  ∂gelu/∂z̄ = 0
@@ -57,8 +57,8 @@ vit_complex.py —— 复数版 ViT 神经量子态前向传播
        仍按推测实现的部分:
            - WQKV 按普通的二维 (d, 3d) 矩阵计算 fan(相当于 Flax 的 Dense(3d));
              若作者用多维 kernel 的 DenseGeneral,fan 的算法不同,方差也会不同;
-           - 位置编码:实部、虚部各 N(0, 0.01²/2),E|pos|² = 1e-4(旧版 0.02²,dirty 测试中);
-           - LayerNorm 按 Flax 默认:γ、β 为实数,初值 γ = 1、β = 0,ε = 1e-6(第 3 条,调试日志第 40 项)。
+           - 位置编码保持原实现:实部、虚部各 N(0, 0.02²/2);
+           - LayerNorm 的 γ = 1、β = 0(Flax 默认)。
 """
 
 import jax
@@ -126,28 +126,22 @@ class ComplexDense(nnx.Module):
 # ====================================================================
 class ComplexLayerNorm(nnx.Module):
     """
-    复数输入的 LayerNorm(按 Flax linen.LayerNorm 的默认写法):
+    复数 LayerNorm:
 
         μ   = mean(y)                     复数均值
-        σ²  = mean(|y - μ|²)              实方差(模平方平均;与 Flax 的 mean|y|² − |μ|² 数学上相同)
-        ŷ   = (y - μ)/√(σ² + ε) · γ + β   γ、β 为实数,ε = 1e-6
+        σ²  = mean(|y - μ|²)              实方差(模平方平均)
+        ŷ   = (y - μ)/√(σ² + ε) · γ + β   除以正实数 → 相位不变
 
-    与旧版的区别(调试日志第 40 项):
-        旧版 γ、β 为复数(各有实部虚部两组参数),ε = 1e-5;
-        Flax 的 LayerNorm 默认 param_dtype = float32,即使输入是复数,γ、β 也是实数,ε 默认 1e-6。
-        作者用 NetKet 3 + Flax,若直接调用 LayerNorm 而未特意改 param_dtype,就是本写法(推测,待作者确认)。
-    数值/物理含义:
-        - 分母是正实数,不改变 y−μ 各分量的辐角;γ 为实数时,LayerNorm 只能逐特征缩放模长、
-          不能再给各特征附加相位,β 只能沿实轴平移。相位信息仍完整保留在 y 中,由后续注意力/FFN 的复数权重处理。
-        - 每个 LayerNorm 的参数由 4d 个实数减为 2d 个(Nl = 1 时全网少 128 个参数)。
-        - ε:初始化时 LayerNorm 输入的方差约 4e-4(主要来自位置编码),旧 ε = 1e-5 占其 2.5%,
-          新 ε = 1e-6 占 0.25%,归一化更接近"严格除以标准差"。
-    初始化 γ = 1,β = 0,即仿射部分初始为恒等(与旧版初值相同,所以初始前向只差在 ε)。
+    关键:分母是正实数,不改变 y−μ 各分量的辐角;相位由复数 γ 恢复。
+    所以输出仍是复数,不会被压平。
+    初始化 γ = 1(实),β = 0,即仿射部分初始为恒等(归一化本身仍起作用,整层不是恒等变换)。
     """
     def __init__(self, d: int):    # ★:x64 下默认 float64
-        self.gamma = nnx.Param(jnp.ones(d))        # γ:实数,逐特征缩放
-        self.beta = nnx.Param(jnp.zeros(d))        # β:实数,逐特征平移(沿实轴)
-        self.eps = 1e-6                            # Flax LayerNorm 默认值
+        self.gamma_re = nnx.Param(jnp.ones(d))     # γ 实部
+        self.gamma_im = nnx.Param(jnp.zeros(d))    # γ 虚部
+        self.beta_re = nnx.Param(jnp.zeros(d))     # β 实部
+        self.beta_im = nnx.Param(jnp.zeros(d))     # β 虚部
+        self.eps = 1e-5
 
     def __call__(self, y):
         # y: (M, Np, d) 复数
@@ -156,8 +150,9 @@ class ComplexLayerNorm(nnx.Module):
         var = jnp.mean(jnp.abs(yc) ** 2, axis=-1, keepdims=True)  # (M, Np, 1) 实数方差
         yhat = yc / jnp.sqrt(var + self.eps)                  # 除以正实数:相位不变
 
-        # 实数 γ、β 作用在复数 ŷ 上:实部虚部按同一比例缩放,β 只加在实部;输出仍为复数
-        return yhat * self.gamma + self.beta                  # (M, Np, d) 复数
+        gamma = self.gamma_re + 1j * self.gamma_im            # (d,) 复数
+        beta = self.beta_re + 1j * self.beta_im               # (d,) 复数
+        return yhat * gamma + beta                            # (M, Np, d) 复数
 
 
 # ====================================================================
@@ -356,21 +351,17 @@ class ViTNQS(nnx.Module):
         #      属于"线性层",normal(0.01) 初始化,偏置置零
         self.embed = ComplexDense(NL, d, kernel_init=LINEAR_INIT, rngs=rngs)
 
-        #   2. 可学习位置编码:(Np, d) 也分成实部虚部，各半高斯
-        #      作者未说明其初始化(待问)。现用复数 normal(0.01):E|pos|² = 1e-4,
-        #      与作者给线性层的 normal(0.01) 同一标度(旧版 0.02,即原版 ViT 的写法,E|pos|² = 4e-4)。
-        #      数值作用:一个点亮像素给嵌入贡献 W_embed[j,:],模长约 0.01·√d ≈ 0.057;
-        #      旧版位置编码模长约 0.02·√d ≈ 0.11,是它的 2 倍,第一层 LayerNorm 的输入里
-        #      位置编码占主导、构型信号被稀释;现在两者模长相当。
-        #      仍用两个独立 key 分别抽实部、虚部(与旧版相同的抽签方式),
-        #      所以同一 SEED 下其余各层参数与旧版逐位相同,只有位置编码整体缩小一半。
+        #   2. 可学习位置编码:(Np, d) 也分成实部虚部，各半高斯,小方差
+        #      作者未说明其初始化,保持原实现 E|pos|² = 0.02²(待问)
+        #      注意:嵌入输出幅度 ~0.01·√(占据数),与位置编码同量级,
+        #      第一层 LayerNorm 会把两者之和重新归一化到 O(1)
         k = rngs.params()
         self.pos_embed_re = nnx.Param(
-            jax.random.normal(k, (Np, d)) * (0.01 / jnp.sqrt(2.0))
+            jax.random.normal(k, (Np, d)) * (0.02 / jnp.sqrt(2.0))
         )
         k = rngs.params()
         self.pos_embed_im = nnx.Param(
-            jax.random.normal(k, (Np, d)) * (0.01 / jnp.sqrt(2.0))
+            jax.random.normal(k, (Np, d)) * (0.02 / jnp.sqrt(2.0))
         )
 
         #   3. Nl 层复数 Transformer 块(nnx.List 追踪子模块参数) 

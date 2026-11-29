@@ -296,15 +296,16 @@ def git_commit_tag():
         return "nocommit"
 
 
-def unique_base_path(NS, seed, commit):
+def unique_base_path(NS, seed, commit, name_tag=""):
     """
-    结果文件名(不含扩展名):logs/train_NS{NS}_seed{seed}_{commit}。
+    结果文件名(不含扩展名):logs/train_NS{NS}_seed{seed}_{commit}{name_tag}。
+    name_tag 用于区分同一代码的不同运行模式(如开启预训练时为 "-pre"),默认空。
     若同名的 .npz 或 .log 已存在,追加运行时间,保证不覆盖旧结果。
     """
     here = os.path.dirname(os.path.abspath(__file__))
     log_dir = os.path.join(here, "logs")
     os.makedirs(log_dir, exist_ok=True)
-    base = os.path.join(log_dir, f"train_NS{NS}_seed{seed}_{commit}")
+    base = os.path.join(log_dir, f"train_NS{NS}_seed{seed}_{commit}{name_tag}")
     if os.path.exists(base + ".npz") or os.path.exists(base + ".log"):
         base += time.strftime("_%Y%m%d-%H%M%S")
     return base
@@ -344,11 +345,13 @@ class SplitDiagnostics:
     # 窗口外构型诊断(window_stats,与 E_U 同频):含义见 window_stats 的说明
     WIN_KEYS = ("nOutS", "nBlock", "nBlockOut", "T1_perf", "r_block", "r_out", "r_in", "gap_block")
 
-    def __init__(self, NS, seed, max_iter, n_iter, E_REF):
+    def __init__(self, NS, seed, max_iter, n_iter, E_REF, name_tag=""):
         self.NS, self.seed, self.max_iter, self.n_iter, self.E_REF = NS, seed, max_iter, n_iter, E_REF
         self.diag_every = diag_every_for(NS)
         self.commit = git_commit_tag()
-        self.base = unique_base_path(NS, seed, self.commit)
+        self.base = unique_base_path(NS, seed, self.commit, name_tag)
+        # 主程序附加的数组(如 W_embed 快照),每次存盘原样写进 npz;由调用方直接赋值更新
+        self.extra_arrays = {}
         # 逐轮记录;下标 == iteration,未计算的轮保持 nan
         self.rec = {k: np.full(max_iter, np.nan) for k in self.REC_KEYS + self.WIN_KEYS}
         self.win_snap = None           # 最近一次 window_stats 的逐构型数组,存 npz 供画散点图
@@ -478,6 +481,7 @@ class SplitDiagnostics:
             # 最近一次窗口外诊断的逐构型数组(U 上每个构型一项):激发深度、对数振幅比、是否在 S、两套概率
             out.update({f"win_{k}": v for k, v in self.win_snap.items()},
                        win_iter=self.win_snap_iter)
+        out.update(self.extra_arrays)
         if extra:
             out.update(extra)
         np.savez(self.base + ".npz", **out)
