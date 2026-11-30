@@ -267,6 +267,10 @@ def run_training():
     pre_str = (f"预训练 开启(NS_PRE={NS_PRE}, N_PRE={N_PRE})" if DO_PRETRAIN
                else f"预训练 关闭(NS_PRE={NS_PRE}, N_PRE={N_PRE} 不生效)")
     print(f"[配置] 运行:    SEED={SEED}, N_ITER={N_ITER};{pre_str};窗口 K_WINDOW={K_WINDOW}")
+    import sr_jvp as _sr
+    reg_str = ("S + λ·I(diag_shift=λ)" if _sr.REG_MODE == "shift"
+               else f"S + λ·diag(S) + {_sr.DIAG_SHIFT_FIXED}·I(diag_scale=λ)")
+    print(f"[配置] SR:      正则 {reg_str};CG {'热启动' if _sr.CG_WARM_START else '冷启动 x0=0'}")
 
     # ---- 0. 初始化 ViT 模型 ----
     model = ViTNQS(d=net.d, h=net.h, Nl=net.Nl, Np=Np, NL=NL, rngs=nnx.Rngs(SEED))

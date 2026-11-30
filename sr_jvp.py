@@ -39,8 +39,14 @@ sr_jvp.py —— 复数随机重构(SR)参数更新(NetKet QGTJacobianDense 路�
        每个 CG 迭代只是两次 (2NS×P) 稠密矩阵乘,毫秒级;
        上一版"每个 CG 迭代一次 jvp+vjp"的隐式写法是训练时间从
        4 分钟涨到 14 分钟的主因,本版予以修复。
-    3. 正则化:纯对角平移 λ·I(不引入标度不变 λ·S_kk),
-       λ 线性调度 0.1 → 5×10⁻⁵(论文 Fig.2 设置)。
+    3. 正则化:NetKet 的一般形式 (S + ε₁·diag(S) + ε₂·I) x = f,由 REG_MODE 选读法:
+       "shift"(默认;第 0–44 项及第 46 项起):ε₁ = 0,ε₂ = λ(t) ⇔ SR(diag_shift=λ)
+       "scale"(第 45 项试过,1024 中位差 1.7 倍,不用):ε₁ = λ(t),ε₂ = 0.01 常数 ⇔ SR(diag_scale=λ),diag_shift 留默认
+       λ 线性调度 0.1 → 5×10⁻⁵(论文 Fig.2 设置;论文只写 "diagonal shift",读法见交接文档 43- 第 7 节)。
+       "scale" 照 NetKet qgt_jacobian_common.rescale 实现:D_k = √(S_kk + ε₂/ε₁),
+       雅可比列除以 D,CG 解 (ÔᵀÔ + ε₁ I) x̂ = D⁻¹f,再取 x = D⁻¹x̂;
+       代回即 D⁻¹(S + ε₁D²)D⁻¹(Dx) = D⁻¹f ⇔ (S + ε₁S_kk + ε₂) x = f。
+       CG 的 tol 作用在缩放后的方程上(相当于 Jacobi 预条件),与 NetKet 一致。
     4. 参数更新:θ ← θ − η·x,不做任何守卫/截断(NetKet 原样,病态只打印)。
     5. 全局 float64(NetKet 默认):exp 上溢线 ±709,E_loc 比值不裁剪。
 """
@@ -57,6 +63,10 @@ from hyperpara import train as train_cfg   # 学习率/对角位移调度参数
 
 # CG 初值:False = 每步冷启动 x0 = 0(NetKet 默认的实际行为,第 44 项起);True = 用上一轮的解热启动(第 0–43 项)
 CG_WARM_START = False
+
+# 正则读法(见模块说明第 3 条):"shift" = SR(diag_shift=λ);"scale" = SR(diag_scale=λ) 且 diag_shift 留 NetKet 默认值
+REG_MODE = "shift"
+DIAG_SHIFT_FIXED = 0.01                    # "scale" 时的常数 ε₂(NetKet SR 的 diag_shift 默认值)
 from ham_NO import H_act_on                # 矩阵元与邻居查询(CPU 侧)
 
 
@@ -270,18 +280,33 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
         # 所以解不含零空间分量;热启动时上一步解的零空间分量(残差仅 λ·n)会被 CG 原样继承,
         # 相当于在当前 S 看不见的方向上加动量(交接文档 43- 第 6 节)。
         x0 = jnp.asarray(ops.last_delta) if CG_WARM_START else jnp.zeros(ops.P)
-        delta, cg_info = ops.cg_solve(
-            jnp.asarray(O_flat), jnp.asarray(f), lam, x0
+        if REG_MODE == "scale":
+            # 标度不变正则(NetKet diag_scale):ε₁ = λ(t) 按 S_kk 比例阻尼,ε₂ 为常数底。
+            # 物理上:S_kk 小的参数(如只被小 p 构型点亮的深层嵌入行)不再被统一的 λ 压住,
+            # 但 ε₂ = 0.01 在后段会成为主导阻尼(λ 降到 5e-5 时 ε₂/ε₁ = 200)。
+            eps1 = lam
+            D = np.sqrt(np.sum(O_flat ** 2, axis=0) + DIAG_SHIFT_FIXED / eps1)   # (P,),≥ √(ε₂/ε₁) ≥ 0.3
+            O_solve = O_flat / D[None, :]          # 列归一化后的雅可比 Ô
+            f_solve = f / D                        # D⁻¹ f
+            x0 = x0 * D                            # NetKet:x0 也换到缩放坐标(冷启动时仍为 0)
+            shift = eps1
+        else:
+            D = None
+            O_solve, f_solve, shift = O_flat, f, lam
+        x_hat, cg_info = ops.cg_solve(
+            jnp.asarray(O_solve), jnp.asarray(f_solve), shift, x0
         )
-        delta = np.asarray(delta)
+        x_hat = np.asarray(x_hat)
+        delta = x_hat / D if D is not None else x_hat     # 换回原参数坐标
         cg_info = int(np.asarray(cg_info)) if cg_info is not None else -1
         ops.last_delta = delta.copy()
 
     # ---- 7. 监控:只打印,不拦截(NetKet 无守卫)----
     delta_ratio = float(np.linalg.norm(delta) / max(np.linalg.norm(vec), 1e-30))
-    r = O_flat @ delta
-    resid = float(np.linalg.norm(O_flat.T @ r + lam * delta - f)
-                  / max(np.linalg.norm(f), 1e-30))
+    # CG 实际所解方程的相对残差("scale" 时为缩放后的方程;CG 的 tol 就作用在它上面)
+    r = O_solve @ x_hat
+    resid = float(np.linalg.norm(O_solve.T @ r + shift * x_hat - f_solve)
+                  / max(np.linalg.norm(f_solve), 1e-30))
     n_bad_delta = int(np.sum(~np.isfinite(delta)))
 
     warn = []
