@@ -57,6 +57,7 @@ import time
 
 from hyperpara import physics, net, train, L, Np, NL
 from config import ini_config, encode_NO, K_WINDOW   # 构型初始化(活性窗口)与图片编码
+from config import _intlist_to_bits                  # 大整数构型 → (N, L) 位矩阵(只用于 S 快照存盘)
 from ham_NO import get_conn as _get_conn_raw      # 邻居查询(扩展/补邻用)
 #from ham_NO import H_act_on
 from functools import lru_cache
@@ -240,6 +241,15 @@ def embed_W(model):
     return np.asarray(model.embed.W_re.value) + 1j * np.asarray(model.embed.W_im.value)
 
 
+def param_vec(model):
+    """全部网络参数展平成一维实数组(与 SrOps / sr_update 用同一种 nnx.split + ravel_pytree 顺序)。只读。
+    离线恢复:用同一份 hyperpara 新建 ViTNQS,nnx.split + ravel_pytree 拿到 unravel,
+    nnx.merge(graphdef, unravel(vec)) 即得到存盘时的网络(初始化 seed 无关,参数全部被覆盖)。"""
+    _, st = nnx.split(model)
+    vec, _ = jax.flatten_util.ravel_pytree(st)
+    return np.asarray(vec)
+
+
 def run_training():
     """预训练 + 正式训练(子空间展开 + 截断 + SR 参数更新)。"""
 
@@ -301,14 +311,32 @@ def run_training():
     Wemb_start = embed_W(model)
     Wemb_hist, Wemb_iter = [], []
 
-    def update_wemb_record(it):
+    # ---- 0.5 只读诊断:子空间与全部参数的快照(第 43 项,不影响训练)----
+    # 用途:① 离线检查自旋翻转对称(S 是否闭合、伙伴构型的 |ψ|² 是否相等,sym_check.py);
+    #       ② 末轮参数 + S + CG 热启动向量,供"固定 S 续训"(T₂ 诊断)从训练终点原样接着跑。
+    # npz 字段(与 W_embed 快照同一批轮次:每 EU_EVERY 轮 + 末轮):
+    #   snap_S       (K, NS, L) uint8  第 it 轮截断得到的 S_{t+1} 的位矩阵(第 b 列 = 第 b 个物理位,同 index())
+    #   snap_theta   (K, P)     float  第 it 轮开始时(SR 更新之前)的参数 θ_t:正是它在 Se 上排序截断出 S_{t+1}
+    #   snap_iter    (K,)              对应的 it
+    #   theta_final  (P,)              末轮 SR 更新之后的参数 θ_N(续训起点,和 snap_S[-1] 配对)
+    #   cg_last_delta(P,)              末轮 CG 的解(续训时作 CG 热启动初值)
+    # 大小:1024 时 K = 21,约 1.7 MB(S)+ 6 MB(θ),可以接受。
+    snap_S, snap_theta, snap_iter = [], [], []
+
+    def update_wemb_record(it, theta_pre=None, S_now=None):
         Wemb_hist.append(embed_W(model))
         Wemb_iter.append(it)
+        snap_S.append(_intlist_to_bits(S_now))
+        snap_theta.append(theta_pre)
+        snap_iter.append(it)
         diag.extra_arrays = dict(
             Wemb_init=Wemb_init, Wemb_start=Wemb_start,
             Wemb_hist=np.stack(Wemb_hist), Wemb_iter=np.asarray(Wemb_iter),
             lit_count_pre=lit_count_pre, lit_pmass_pre=lit_pmass_pre,
-            lit_count=LIT_COUNT.copy(), lit_pmass=LIT_PMASS.copy())
+            lit_count=LIT_COUNT.copy(), lit_pmass=LIT_PMASS.copy(),
+            snap_S=np.stack(snap_S), snap_theta=np.stack(snap_theta),
+            snap_iter=np.asarray(snap_iter),
+            theta_final=param_vec(model), cg_last_delta=np.asarray(ops.last_delta).copy())
 
     # ---- 0.3 正式训练的初始子空间 ----
     # S 初始为 ini_config(NS):活性窗口小体系精确基态的 top-NS(见 config.py)。
@@ -323,6 +351,9 @@ def run_training():
 
     # ---- 1. 正式训练主循环(lr / λ 调度从第 0 轮重新开始)----
     for it in range(N_ITER):
+        # 快照轮:先记下 SR 更新之前的 θ_t(本轮截断用的就是它),见 0.5 节
+        is_snap = (it % EU_EVERY == 0) or (it == N_ITER - 1)
+        theta_pre = param_vec(model) if is_snap else None
         model, S_next, E, info, Se_idx2, logpsi_all = subspace_iteration(
             model, S, NS, it, ops, timers, tag="iter")
 
@@ -333,8 +364,9 @@ def run_training():
         S = S_next
 
         # W_embed 快照:每 EU_EVERY 轮 + 末轮(此时 model 已是本轮 SR 更新之后的参数)
-        if it % EU_EVERY == 0 or it == N_ITER - 1:
-            update_wemb_record(it)
+        # 同时存 S_{t+1} 与 θ_t(0.5 节);theta_final / cg_last_delta 每次覆盖,末轮即为终点值
+        if is_snap:
+            update_wemb_record(it, theta_pre, S)
 
         if it % 100 == 0:
             timers.report(it=it)
