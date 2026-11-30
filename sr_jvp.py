@@ -31,7 +31,9 @@ sr_jvp.py —— 复数随机重构(SR)参数更新(NetKet QGTJacobianDense 路�
        峰值内存 O(2NS·P) ≈ 75 MB @ NS=256,不会像整函数 jacrev 那样
        因 512 个余切把激活放大 512 倍而 OOM。
     2. 求解:jax.scipy.sparse.linalg.cg,默认容差(tol=1e-5,atol=0)
-       + x0 热启动(NetKet SR(solver_restart=False) 默认行为)。
+       + 每步冷启动 x0 = 0(第 44 项起,CG_WARM_START = False)。NetKet v3.6–3.22 的代码是
+       x0 = self.x0 if self.solver_restart else None,默认 solver_restart=False ⇒ 冷启动
+       (其 docstring 写反了;第 0–43 项照 docstring 用的是热启动)。
        matvec 用稠密 O:(S+λI)v = Oᵀ(O v) + λv —— 与 NetKet
        QGTJacobianDenseT.__matmul__ 的 mat_vec 逐项一致。
        每个 CG 迭代只是两次 (2NS×P) 稠密矩阵乘,毫秒级;
@@ -52,6 +54,9 @@ jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_matmul_precision", "highest")
 
 from hyperpara import train as train_cfg   # 学习率/对角位移调度参数
+
+# CG 初值:False = 每步冷启动 x0 = 0(NetKet 默认的实际行为,第 44 项起);True = 用上一轮的解热启动(第 0–43 项)
+CG_WARM_START = False
 from ham_NO import H_act_on                # 矩阵元与邻居查询(CPU 侧)
 
 
@@ -76,7 +81,7 @@ class SrOps:
         self.params_vec = params_vec
         self.P = int(params_vec.size)      # 实数参数总数
 
-        # CG 热启动状态:x0 = 上一轮的解(NetKet solver_restart=False 默认行为)
+        # 上一轮 CG 的解:CG_WARM_START = True 时作下一轮初值;冷启动时只用于存盘(npz 的 cg_last_delta)
         self.last_delta = np.zeros(self.P)
 
         # ---- 内层普通函数(静态闭包)----
@@ -102,7 +107,7 @@ class SrOps:
         self.o_batch = jax.jit(jax.vmap(_sample_jac, in_axes=(None, 0)))
 
         def _cg_solve(O, f, lam, x0):
-            # NetKet 同款:jax cg 默认容差(tol=1e-5,atol=0)+ x0 热启动。
+            # NetKet 同款:jax cg 默认容差(tol=1e-5,atol=0)+ x0 由调用方给(默认冷启动 0)。
             # matvec 用稠密 O:与 QGTJacobianDenseT.__matmul__ 一致。
             def matvec(v):
                 return O.T @ (O @ v) + lam * v
@@ -259,9 +264,12 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
         train_cfg.diag_shift_final - train_cfg.diag_shift_init
     ) * progress
 
-    # ---- 6. 解 (S + λI) x = f:稠密 matvec + 默认容差 + x0 热启动 ----
+    # ---- 6. 解 (S + λI) x = f:稠密 matvec + 默认容差 + x0(默认冷启动,见 CG_WARM_START)----
     with timers.scope("cg"):
-        x0 = jnp.asarray(ops.last_delta)
+        # 冷启动 x0 = 0:Krylov 子空间从 f 出发,而 f = Oᵀ(2y) 在雅可比行空间内,
+        # 所以解不含零空间分量;热启动时上一步解的零空间分量(残差仅 λ·n)会被 CG 原样继承,
+        # 相当于在当前 S 看不见的方向上加动量(交接文档 43- 第 6 节)。
+        x0 = jnp.asarray(ops.last_delta) if CG_WARM_START else jnp.zeros(ops.P)
         delta, cg_info = ops.cg_solve(
             jnp.asarray(O_flat), jnp.asarray(f), lam, x0
         )

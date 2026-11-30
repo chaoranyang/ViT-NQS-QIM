@@ -225,3 +225,4 @@ CLAUDE.md
 # ---- 本项目:画图输出(plot_fig2a.py 生成,只存在本机)----
 figures/
 ViT-NQS复现_问题与调试清单.md
+complex_time_krylov_NQS_讨论.md
