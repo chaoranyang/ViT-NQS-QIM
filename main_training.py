@@ -49,6 +49,9 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
                                          从第 300 轮起按原 lr/λ 调度跑到第 N_ITER−1 轮,但每轮不截断(S 固定为 S₃₀₁),
                                          其余(扩展、补邻、E_loc 含 leak、SR、误差分解)照旧。
                                          结果文件名 commit 后加 "-frz300";不能与预训练同时开启。
+    python main_training.py 0 1000 1024 0 logs/train_NS1024_seed0_4e0d913-dirty.npz 300 0.01
+                                         第 7 个参数:λ 整体缩放(第 51 项诊断,λ(t) = 0.01 × 论文调度),
+                                         文件名再加 "-lam0.01";不给时为 1(论文调度)。
 """
 
 import sys
@@ -101,6 +104,12 @@ DO_PRETRAIN = (int(sys.argv[4]) != 0) if len(sys.argv) > 4 else False
 # 不给时 FREEZE_SRC = None,行为与之前完全一样(VS Code 点运行不受影响)。
 FREEZE_SRC = sys.argv[5] if len(sys.argv) > 5 else None
 FREEZE_IT = int(sys.argv[6]) if len(sys.argv) > 6 else None
+# λ 整体缩放(第 51 项,诊断用):命令行第 7 个参数,λ(t) = LAM_SCALE × 论文调度;不给时为 1.0(论文调度)。
+# 通过修改 sr_jvp.LAM_SCALE 生效(sr_update 每步读取该模块变量)。
+LAM_SCALE = float(sys.argv[7]) if len(sys.argv) > 7 else 1.0
+if LAM_SCALE != 1.0:
+    import sr_jvp as _sr_mod
+    _sr_mod.LAM_SCALE = LAM_SCALE
 if FREEZE_SRC is not None:
     assert FREEZE_IT is not None, "冻结模式需要第 6 个参数:冻结起点轮数(如 300)"
     assert not DO_PRETRAIN, "冻结模式从来源快照的参数出发,不能同时开启预训练(第 4 个参数须为 0)"
@@ -280,6 +289,8 @@ def run_training():
     # 开启预训练时文件名 commit 后加 "-pre",与同 seed 的无预训练结果区分
     # 冻结模式文件名加 "-frz{起点}",与同 seed 的正常训练区分(unique_base_path 另有防重名)
     name_tag = "-pre" if DO_PRETRAIN else (f"-frz{FREEZE_IT}" if FREEZE_SRC is not None else "")
+    if LAM_SCALE != 1.0:
+        name_tag += f"-lam{LAM_SCALE:g}"      # 如 "-frz300-lam0.01",与论文调度的结果区分
     diag = SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag)
     # ---- 本次运行生效的全部配置(写进 log 开头,便于事后核对,不必再靠 commit 号去查 hyperpara.py)----
     print(f"[配置] physics: No={physics.No}, Nb={physics.Nb}, t={physics.t}, U={physics.U}, "
@@ -293,7 +304,8 @@ def run_training():
     import sr_jvp as _sr
     reg_str = ("S + λ·I(diag_shift=λ)" if _sr.REG_MODE == "shift"
                else f"S + λ·diag(S) + {_sr.DIAG_SHIFT_FIXED}·I(diag_scale=λ)")
-    print(f"[配置] SR:      正则 {reg_str};CG {'热启动' if _sr.CG_WARM_START else '冷启动 x0=0'}")
+    print(f"[配置] SR:      正则 {reg_str};CG {'热启动' if _sr.CG_WARM_START else '冷启动 x0=0'};"
+          f"λ 缩放 LAM_SCALE = {_sr.LAM_SCALE:g}{'(论文调度)' if _sr.LAM_SCALE == 1.0 else '(诊断,偏离论文)'}")
     if FREEZE_SRC is not None:
         print(f"[配置] 冻结 S:  来源 {FREEZE_SRC} 第 {FREEZE_IT} 轮快照(θ_{FREEZE_IT} 与 S_{FREEZE_IT + 1});"
               f"第 {FREEZE_IT}–{N_ITER - 1} 轮不截断,lr/λ 按原调度")

@@ -67,6 +67,10 @@ CG_WARM_START = False
 # 正则读法(见模块说明第 3 条):"shift" = SR(diag_shift=λ);"scale" = SR(diag_scale=λ) 且 diag_shift 留 NetKet 默认值
 REG_MODE = "shift"
 DIAG_SHIFT_FIXED = 0.01                    # "scale" 时的常数 ε₂(NetKet SR 的 diag_shift 默认值)
+# λ 整体缩放(第 51 项因果检验):λ(t) = LAM_SCALE × 论文调度。默认 1.0 = 论文调度,行为不变。
+# 由 main_training.py 的命令行第 7 个参数设置;只作诊断用(偏离论文)。
+# 物理作用:SR 在 QGT 本征值 σ² 的方向上有效步长 ∝ σ²/(σ² + λ),λ 缩小 → σ² < λ 的"迟钝"方向不再被压住。
+LAM_SCALE = 1.0
 from ham_NO import H_act_on                # 矩阵元与邻居查询(CPU 侧)
 
 
@@ -273,6 +277,7 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
     lam = train_cfg.diag_shift_init + (
         train_cfg.diag_shift_final - train_cfg.diag_shift_init
     ) * progress
+    lam = lam * LAM_SCALE                     # 第 51 项诊断开关;默认 1.0 不改变数值
 
     # ---- 6. 解 (S + λI) x = f:稠密 matvec + 默认容差 + x0(默认冷启动,见 CG_WARM_START)----
     with timers.scope("cg"):
