@@ -52,6 +52,10 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
     python main_training.py 0 1000 1024 0 logs/train_NS1024_seed0_4e0d913-dirty.npz 300 0.01
                                          第 7 个参数:λ 整体缩放(第 51 项诊断,λ(t) = 0.01 × 论文调度),
                                          文件名再加 "-lam0.01";不给时为 1(论文调度)。
+    python main_training.py 0 1000 1024 0 logs/train_NS1024_seed0_4e0d913-dirty.npz 300 0.01 in
+                                         第 8 个参数:SR 力向量用的局部能量(第 52 项诊断)。"full"(默认)= 论文写法,含 leak;
+                                         "in" = 只用 S 内部分,力为 E_S(严格 Rayleigh 商)的严格梯度,文件名再加 "-ein"。
+                                         "in" 只能与冻结 S 同时使用(偏离论文 Eq. S3,只作诊断)。
 """
 
 import sys
@@ -110,6 +114,14 @@ LAM_SCALE = float(sys.argv[7]) if len(sys.argv) > 7 else 1.0
 if LAM_SCALE != 1.0:
     import sr_jvp as _sr_mod
     _sr_mod.LAM_SCALE = LAM_SCALE
+# 力向量的局部能量(第 52 项,诊断用):命令行第 8 个参数 "full"(默认,含 leak)或 "in"(只用 S 内,E_S 的严格梯度)。
+# 通过修改 sr_jvp.ELOC_MODE 生效。"in" 必须与冻结 S 同用:S 可变时会重演第 34 项的截断贪心爬山与塌缩。
+ELOC_MODE = sys.argv[8] if len(sys.argv) > 8 else "full"
+assert ELOC_MODE in ("full", "in"), f"第 8 个参数只能是 full 或 in,收到 {ELOC_MODE!r}"
+if ELOC_MODE != "full":
+    assert FREEZE_SRC is not None, "ELOC_MODE = in 只能与冻结 S 同时使用(第 5、6 个参数),见第 34 项"
+    import sr_jvp as _sr_mod
+    _sr_mod.ELOC_MODE = ELOC_MODE
 if FREEZE_SRC is not None:
     assert FREEZE_IT is not None, "冻结模式需要第 6 个参数:冻结起点轮数(如 300)"
     assert not DO_PRETRAIN, "冻结模式从来源快照的参数出发,不能同时开启预训练(第 4 个参数须为 0)"
@@ -291,6 +303,8 @@ def run_training():
     name_tag = "-pre" if DO_PRETRAIN else (f"-frz{FREEZE_IT}" if FREEZE_SRC is not None else "")
     if LAM_SCALE != 1.0:
         name_tag += f"-lam{LAM_SCALE:g}"      # 如 "-frz300-lam0.01",与论文调度的结果区分
+    if ELOC_MODE == "in":
+        name_tag += "-ein"                    # 如 "-frz300-lam0.01-ein":力向量只用 S 内局部能量
     diag = SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag)
     # ---- 本次运行生效的全部配置(写进 log 开头,便于事后核对,不必再靠 commit 号去查 hyperpara.py)----
     print(f"[配置] physics: No={physics.No}, Nb={physics.Nb}, t={physics.t}, U={physics.U}, "
@@ -305,7 +319,8 @@ def run_training():
     reg_str = ("S + λ·I(diag_shift=λ)" if _sr.REG_MODE == "shift"
                else f"S + λ·diag(S) + {_sr.DIAG_SHIFT_FIXED}·I(diag_scale=λ)")
     print(f"[配置] SR:      正则 {reg_str};CG {'热启动' if _sr.CG_WARM_START else '冷启动 x0=0'};"
-          f"λ 缩放 LAM_SCALE = {_sr.LAM_SCALE:g}{'(论文调度)' if _sr.LAM_SCALE == 1.0 else '(诊断,偏离论文)'}")
+          f"λ 缩放 LAM_SCALE = {_sr.LAM_SCALE:g}{'(论文调度)' if _sr.LAM_SCALE == 1.0 else '(诊断,偏离论文)'};"
+          f"力向量 E_loc = {_sr.ELOC_MODE}{'(含 leak,论文写法)' if _sr.ELOC_MODE == 'full' else '(只用 S 内,E_S 严格梯度,诊断)'}")
     if FREEZE_SRC is not None:
         print(f"[配置] 冻结 S:  来源 {FREEZE_SRC} 第 {FREEZE_IT} 轮快照(θ_{FREEZE_IT} 与 S_{FREEZE_IT + 1});"
               f"第 {FREEZE_IT}–{N_ITER - 1} 轮不截断,lr/λ 按原调度")
@@ -402,7 +417,8 @@ def run_training():
             snap_iter=np.asarray(snap_iter),
             theta_final=param_vec(model), cg_last_delta=np.asarray(ops.last_delta).copy(),
             # 冻结模式的来源与起点(正常训练为空串 / −1)
-            freeze_src=FREEZE_SRC or "", freeze_it=FREEZE_IT if FREEZE_IT is not None else -1)
+            freeze_src=FREEZE_SRC or "", freeze_it=FREEZE_IT if FREEZE_IT is not None else -1,
+            lam_scale=LAM_SCALE, eloc_mode=ELOC_MODE)   # 第 51、52 项的诊断开关
 
     # ---- 0.3 正式训练的初始子空间 ----
     # S 初始为 ini_config(NS):活性窗口小体系精确基态的 top-NS(见 config.py)。

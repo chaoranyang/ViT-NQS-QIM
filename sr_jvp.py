@@ -71,6 +71,13 @@ DIAG_SHIFT_FIXED = 0.01                    # "scale" 时的常数 ε₂(NetKet S
 # 由 main_training.py 的命令行第 7 个参数设置;只作诊断用(偏离论文)。
 # 物理作用:SR 在 QGT 本征值 σ² 的方向上有效步长 ∝ σ²/(σ² + λ),λ 缩小 → σ² < λ 的"迟钝"方向不再被压住。
 LAM_SCALE = 1.0
+# SR 力向量用哪种局部能量(第 52 项诊断开关):
+#   "full" = 论文 Eq. S3 写法,E_loc 含 S 外邻居(leak),力 = E_θ = E_S + Re L 的"梯度"(默认,行为不变);
+#   "in"   = 只用 S 内部分,z = E_loc_in − E_S,力 f = 2 O_flatᵀ y_in 是 S 内严格 Rayleigh 商 E_S 的严格梯度
+#            (第 34 项用中心差分验证过这一写法)。物理作用:把 leak 从损失里拿掉,SR 追的就是 T₂ 本身。
+# 只允许与冻结 S 同时使用(main_training.py 中有断言):S 可变时第 34 项的"截断贪心爬山"会让训练塌缩。
+# E_θ、T₁/T₂/T₃ 等诊断量照旧计算,只有力向量 f 改变。由 main_training.py 的命令行第 8 个参数设置。
+ELOC_MODE = "full"
 from ham_NO import H_act_on                # 矩阵元与邻居查询(CPU 侧)
 
 
@@ -266,7 +273,12 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
         # 力向量:f = 2·O_flatᵀ · [√p⊙Re(E_loc−E); √p⊙Im(E_loc)],即 f_k = 2 Σ p Re[(O_k−⟨O_k⟩)*(E_loc−E)]
         # 系数 2:论文 Eq.S5 未写,来自 NetKet 的 log_pdf = 2·Re logψ(日志第 14 项)。
         # 与未中心化形式相差 2·Im⟨O_k⟩·Im⟨E_loc⟩:E 只取实部,S 上 ⟨E_loc⟩ 含 leak 时虚部不必为 0,交叉项不严格抵消。
-        z = E_loc - E
+        if ELOC_MODE == "in":
+            # 第 52 项:只用 S 内局部能量 → f 为 E_S(严格 Rayleigh 商)的严格梯度,leak 不进入力向量。
+            # Σ p E_loc_in = E_S 为实数(H 厄米),中心化交叉项 2·Im⟨O_k⟩·Im⟨E_loc_in⟩ 在舍入内为 0。
+            z = E_loc_in - E_S
+        else:
+            z = E_loc - E
         y = np.concatenate([np.sqrt(p) * np.real(z), np.sqrt(p) * np.imag(z)])
         f = 2.0*(O_flat.T @ y)                          # (P,)
         f_norm = float(np.linalg.norm(f))         # 力向量范数:健康收敛时持续下降
