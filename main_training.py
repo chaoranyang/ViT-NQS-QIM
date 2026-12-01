@@ -43,6 +43,12 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
                                          第 4 个参数 = 1:先预训练(NS_PRE / N_PRE 见 pre_training.py)再正式训练;
                                          不传或 = 0:不预训练。开启预训练时结果文件名的 commit 后加 "-pre",
                                          与无预训练的同 seed 结果区分(plot_fig2a 会把它们当作不同组)
+    python main_training.py 0 1000 1024 0 logs/train_NS1024_seed0_4e0d913-dirty.npz 300
+                                         第 5、6 个参数:冻结 S 续训(第 46 项,T₂ 诊断)。
+                                         从来源 npz 中 snap_iter == 300 的快照取 θ₃₀₀ 与 S₃₀₁,
+                                         从第 300 轮起按原 lr/λ 调度跑到第 N_ITER−1 轮,但每轮不截断(S 固定为 S₃₀₁),
+                                         其余(扩展、补邻、E_loc 含 leak、SR、误差分解)照旧。
+                                         结果文件名 commit 后加 "-frz300";不能与预训练同时开启。
 """
 
 import sys
@@ -91,6 +97,13 @@ NS_FROM_CLI = len(sys.argv) > 3            # 只用于打印配置时标注来�
 # 是否预训练:命令行第 4 个参数,1 = 开启,不传或 0 = 关闭(第 40 项起默认关闭)。
 # 做成开关而不是注释/取消注释,使"有预训练"与"无预训练"的对照能用同一份代码(同一个 commit)跑出来。
 DO_PRETRAIN = (int(sys.argv[4]) != 0) if len(sys.argv) > 4 else False
+# 冻结 S 续训(第 46 项):命令行第 5 个参数 = 来源 npz 路径,第 6 个 = 冻结起点轮数(必须是来源的快照轮)。
+# 不给时 FREEZE_SRC = None,行为与之前完全一样(VS Code 点运行不受影响)。
+FREEZE_SRC = sys.argv[5] if len(sys.argv) > 5 else None
+FREEZE_IT = int(sys.argv[6]) if len(sys.argv) > 6 else None
+if FREEZE_SRC is not None:
+    assert FREEZE_IT is not None, "冻结模式需要第 6 个参数:冻结起点轮数(如 300)"
+    assert not DO_PRETRAIN, "冻结模式从来源快照的参数出发,不能同时开启预训练(第 4 个参数须为 0)"
 
 # ---- 只读诊断:哪些像素列在 SR 求和域 S 中被点亮过(交接文档 38-40 第 3.4 节)----
 # 第 j 列在某轮 S_{t+1} 的任一构型、任一行出现 1,则 W_embed 第 j 行在该轮有非零梯度;
@@ -105,9 +118,11 @@ LIT_PMASS = np.zeros(NL)
 # ====================================================================
 # 一轮子空间扩展迭代(预训练与正式训练共用)
 # ====================================================================
-def subspace_iteration(model, S, NS_t, it, ops, timers, tag="iter"):
+def subspace_iteration(model, S, NS_t, it, ops, timers, tag="iter", freeze=False):
     """
     执行一轮"扩展 → 前向 → 截断 → 补邻 → SR 更新",并打印本轮监控行。
+    freeze=True(冻结 S 续训,第 46 项):跳过按 |ψ|² 的截断,S_next = S(SR 求和域固定);
+    其余步骤不变。此时传入的 S 应恰为 NS_t 个构型。
 
     参数:
         model  : 当前网络
@@ -167,8 +182,15 @@ def subspace_iteration(model, S, NS_t, it, ops, timers, tag="iter"):
     # 截断用当前 θ 的波函数(与论文一致);S_next 即本轮 SR 的求和域。
     prob = np.asarray(jnp.exp(2.0 * jnp.real(logpsi_se)))   # 相对权重
     prob_norm = prob / prob.sum()                           # 归一化概率
-    top_idx = np.argsort(-prob_norm)[:NS_t]
-    S_next = [Se_list[i] for i in top_idx]
+    if freeze:
+        # 冻结:不排序,S_next 就是传入的 S。S ⊂ Se 恒成立(Se = S ∪ N(S)),故每个构型都有下标。
+        # top_idx 仍要给出(S_next 在 Se 中的行号),供下面取图片 x_Snext、取 p_S 等共用代码使用。
+        # 构型顺序与 S 一致;E、SR 只依赖集合本身,与顺序无关。
+        top_idx = np.asarray([Se_idx[s] for s in S])
+        S_next = list(S)
+    else:
+        top_idx = np.argsort(-prob_norm)[:NS_t]
+        S_next = [Se_list[i] for i in top_idx]
 
     # ---- (5) 补邻:S_next 的邻居中不属于 Se 的部分 ----
     # S_next ⊂ Se,但它的邻居可能落在 Se 之外，N(N(S))邻居的邻居。
@@ -222,7 +244,7 @@ def subspace_iteration(model, S, NS_t, it, ops, timers, tag="iter"):
     # 由 sr_jvp.py 的 [SR] 行输出,此处不再重复。
     rel_err = abs(E - E_REF) / abs(E_REF)
     overlap = len(set(S) & set(S_next))       # 旧构型保留数
-    max_prob = float(prob_norm[top_idx[0]])
+    max_prob = float(prob_norm[top_idx].max())   # 冻结时 top_idx 不按概率排序,取 max 与正常模式含义一致
     print(
         f"{tag} {it:4d}: "
         f"|Se|={N_se:6d}  "
@@ -256,8 +278,9 @@ def run_training():
     start_time = time.perf_counter()
     # ---- 误差分解诊断器:放在最前面,此后的全部 print(含预训练段)同时写进 logs/ 下的 log 文件 ----
     # 开启预训练时文件名 commit 后加 "-pre",与同 seed 的无预训练结果区分
-    diag = SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF,
-                            name_tag="-pre" if DO_PRETRAIN else "")
+    # 冻结模式文件名加 "-frz{起点}",与同 seed 的正常训练区分(unique_base_path 另有防重名)
+    name_tag = "-pre" if DO_PRETRAIN else (f"-frz{FREEZE_IT}" if FREEZE_SRC is not None else "")
+    diag = SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag)
     # ---- 本次运行生效的全部配置(写进 log 开头,便于事后核对,不必再靠 commit 号去查 hyperpara.py)----
     print(f"[配置] physics: No={physics.No}, Nb={physics.Nb}, t={physics.t}, U={physics.U}, "
           f"J={physics.J}, V={physics.V}, mu={physics.mu}")
@@ -271,6 +294,9 @@ def run_training():
     reg_str = ("S + λ·I(diag_shift=λ)" if _sr.REG_MODE == "shift"
                else f"S + λ·diag(S) + {_sr.DIAG_SHIFT_FIXED}·I(diag_scale=λ)")
     print(f"[配置] SR:      正则 {reg_str};CG {'热启动' if _sr.CG_WARM_START else '冷启动 x0=0'}")
+    if FREEZE_SRC is not None:
+        print(f"[配置] 冻结 S:  来源 {FREEZE_SRC} 第 {FREEZE_IT} 轮快照(θ_{FREEZE_IT} 与 S_{FREEZE_IT + 1});"
+              f"第 {FREEZE_IT}–{N_ITER - 1} 轮不截断,lr/λ 按原调度")
 
     # ---- 0. 初始化 ViT 模型 ----
     model = ViTNQS(d=net.d, h=net.h, Nl=net.Nl, Np=Np, NL=NL, rngs=nnx.Rngs(SEED))
@@ -279,6 +305,28 @@ def run_training():
     # SrOps 构造函数只做 nnx.split + ravel;真正的 jit 编译在首次调用时发生。
     # 预训练与正式训练的 NS 不同,雅可比的批量形状不同,各编译一次。
     ops = SrOps(model)
+
+    # ---- 0.15 冻结模式:从来源快照恢复 θ 与 S(第 46 项)----
+    # 来源 npz 的 snap_theta[k] 是第 snap_iter[k] 轮 SR 更新之前的参数 θ_t,snap_S[k] 是用它截断出的 S_{t+1};
+    # 两者配对后,第 t 轮的 E = E(θ_t, S_{t+1}) 应与来源 log 第 t 轮一致(自检)。
+    # 网络先按 SEED 随机初始化只是为了拿到结构(graphdef);参数随后被快照整体覆盖。
+    S_frozen = None
+    start_it = 0
+    if FREEZE_SRC is not None:
+        from config import _bits_to_intlist
+        src = np.load(FREEZE_SRC)
+        assert int(src["SEED"]) == SEED, f"来源 SEED={int(src['SEED'])} 与命令行 SEED={SEED} 不一致"
+        assert int(src["NS"]) == NS, f"来源 NS={int(src['NS'])} 与命令行 NS={NS} 不一致"
+        k_hit = np.where(src["snap_iter"] == FREEZE_IT)[0]
+        assert k_hit.size == 1, f"来源快照轮为 {src['snap_iter'].tolist()},没有第 {FREEZE_IT} 轮"
+        k = int(k_hit[0])
+        theta_src = np.asarray(src["snap_theta"][k])
+        assert theta_src.size == ops.P, f"来源参数个数 {theta_src.size} ≠ 当前网络 {ops.P}(网络结构不同)"
+        model = nnx.merge(ops.graphdef, ops.unravel(jnp.asarray(theta_src)))
+        S_frozen = _bits_to_intlist(src["snap_S"][k])
+        assert len(set(S_frozen)) == NS, f"来源 S 有 {len(set(S_frozen))} 个不同构型,应为 {NS}"
+        start_it = FREEZE_IT
+        print(f"[冻结] 已载入第 {FREEZE_IT} 轮快照:|θ| = {np.linalg.norm(theta_src):.6f},|S| = {len(S_frozen)}")
 
     print(f"系统规模: L={L}, Np={Np}, NL={NL}")
     print(f"子空间大小 NS={NS}, 调度总轮数={train.max_iter}, 本次运行轮数={N_ITER}, SEED={SEED}\n")
@@ -340,13 +388,16 @@ def run_training():
             lit_count=LIT_COUNT.copy(), lit_pmass=LIT_PMASS.copy(),
             snap_S=np.stack(snap_S), snap_theta=np.stack(snap_theta),
             snap_iter=np.asarray(snap_iter),
-            theta_final=param_vec(model), cg_last_delta=np.asarray(ops.last_delta).copy())
+            theta_final=param_vec(model), cg_last_delta=np.asarray(ops.last_delta).copy(),
+            # 冻结模式的来源与起点(正常训练为空串 / −1)
+            freeze_src=FREEZE_SRC or "", freeze_it=FREEZE_IT if FREEZE_IT is not None else -1)
 
     # ---- 0.3 正式训练的初始子空间 ----
     # S 初始为 ini_config(NS):活性窗口小体系精确基态的 top-NS(见 config.py)。
     # 必须显式传 NS:不传时 config 会用 hyperpara 的 train.NS,命令行给的 NS 就不生效了。
     # 网络沿用预训练后的参数,第一次截断由预训练过的网络决定。
-    S = ini_config(NS)
+    # 冻结模式:S 直接取来源快照的 S_{t+1},此后每轮不变。
+    S = ini_config(NS) if S_frozen is None else S_frozen
     # ---- S0 体检:打印 S0 中构型对角能量 ⟨s|H|s⟩ 的 min/中位/max(不是 rel_err)----
     from ham_NO import H_act_on
     diags = sorted(H_act_on(s)[s] for s in S)
@@ -354,12 +405,14 @@ def run_training():
           f"{diags[0]:.4f} / {diags[len(diags)//2]:.4f} / {diags[-1]:.4f}")
 
     # ---- 1. 正式训练主循环(lr / λ 调度从第 0 轮重新开始)----
-    for it in range(N_ITER):
+    # 冻结模式从 start_it = FREEZE_IT 开始;it 是绝对轮数,lr/λ 调度与诊断记录的下标都按它取,
+    # 所以与来源 run 逐轮对齐(之前各轮的记录保持 nan)。
+    for it in range(start_it, N_ITER):
         # 快照轮:先记下 SR 更新之前的 θ_t(本轮截断用的就是它),见 0.5 节
         is_snap = (it % EU_EVERY == 0) or (it == N_ITER - 1)
         theta_pre = param_vec(model) if is_snap else None
         model, S_next, E, info, Se_idx2, logpsi_all = subspace_iteration(
-            model, S, NS, it, ops, timers, tag="iter")
+            model, S, NS, it, ops, timers, tag="iter", freeze=S_frozen is not None)
 
         # ---- 误差分解诊断(只读;所有量与 E 对应同一对 (θ_t, S_{t+1}),细节见 diag_split.py)----
         with timers.scope("diag"):

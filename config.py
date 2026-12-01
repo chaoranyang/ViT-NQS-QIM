@@ -298,6 +298,17 @@ def _intlist_to_bits(Se_list):
     return bits
 
 
+def _bits_to_intlist(bits):
+    """
+    _intlist_to_bits 的逆:把 (N, L) 0/1 位矩阵还原成大整数构型列表。
+    用途:从 npz 的 snap_S 恢复子空间(冻结 S 续训,第 46 项),与 sym_check.bits_to_ints 同一写法。
+    第 b 列 = 第 b 位(bitorder='little'),与 _intlist_to_bits / index() 约定一致;
+    返回 Python int(不是 numpy 整数),这样才能和 get_conn 产生的构型直接做集合/字典查找。
+    """
+    packed = np.packbits(np.asarray(bits, dtype=np.uint8), axis=1, bitorder='little')  # (N, ceil(L/8))
+    return [int.from_bytes(row.tobytes(), 'little') for row in packed]
+
+
 # ====================================================================
 # 2. 链几何编码(按新 α-major 索引约定重写)
 # ====================================================================
