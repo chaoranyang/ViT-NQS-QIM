@@ -64,6 +64,16 @@ Nb=39 的全空间基态无法展开成向量,故用大池内的精确基态替�
    而论文比较的是能量。
 
 注意:监督拟合事先知道答案,成功只说明网络"能表示",不说明训练"能找到",它给的是上限。
+
+快照模式(第 47 项,命令行第 2–4 个参数):
+    python supervised_fit.py SEED logs/xxx.npz 300 rand    随机初始化(SEED),Adam → L-BFGS
+    python supervised_fit.py SEED logs/xxx.npz 300 snap    从快照的 θ_300 出发,跳过 Adam,直接 L-BFGS
+    · 构型集 = 快照的 S_{t+1}(1024 时 1024 个构型),不再 BFS 建池;
+    · 目标 c = H 投影到 S 上的精确基态,E_pool = E_exact(S);
+    · 于是 ΔE_fit = E_S(ψ) − E_exact(S),与 diag_split 的 T₂ 定义完全相同,可直接和 SR 训练的 T₂ 比较;
+    · 排序检验在此模式下无意义(构型集就是 S 本身),跳过;
+    · snap 起点的自检:起点的 ΔE_fit 与 1−F 应等于来源 log 第 t 轮的 T₂ 与 1−F_S。
+    · 不跑 Adam 的原因:Adam 首步逐参数走满 lr,会把一个已经很好的起点打乱(见上文"第二阶段"的说明)。
 """
 
 import sys
@@ -93,6 +103,19 @@ POOL_FACTOR = 16             # 池大小 = POOL_FACTOR × NS(日志第 26 项最
 # 网络初始化种子:可从命令行传入(如 python supervised_fit.py 1),不传则为 0;
 # 这样补种子时不必改文件,VS Code 里直接点运行仍用 0
 SEED = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+# 快照模式(第 47 项):第 2 个参数 = 来源 npz,第 3 个 = 快照轮数,第 4 个 = 起点("rand" 随机 / "snap" 快照 θ)。
+# 不给时 SNAP_SRC = None,与原来完全一样(BFS 大池 + 随机初始化)。
+SNAP_SRC = sys.argv[2] if len(sys.argv) > 2 else None
+SNAP_IT = int(sys.argv[3]) if len(sys.argv) > 3 else None
+SNAP_INIT = sys.argv[4] if len(sys.argv) > 4 else "rand"
+# 第二阶段 L-BFGS 的目标(第 5 个参数,第 48 项):"fid" = 1−F(默认,原行为);
+# "energy" = ΔE = E_P(ψ) − E_pool(池内严格 Rayleigh 商减精确值;快照模式下 ≡ T₂)。
+# 第 47 项发现 1−F 不是能量的好代理(压 1−F 时 ΔE 可以先升),故直接对能量做全批量 L-BFGS。
+LOSS = sys.argv[5] if len(sys.argv) > 5 else "fid"
+assert LOSS in ("fid", "energy"), f"第 5 个参数应为 fid 或 energy,收到 {LOSS}"
+if SNAP_SRC is not None:
+    assert SNAP_IT is not None, "快照模式需要第 3 个参数:快照轮数(如 300)"
+    assert SNAP_INIT in ("rand", "snap"), f"第 4 个参数应为 rand 或 snap,收到 {SNAP_INIT}"
 # ---- 第一阶段:Adam + 对称加权对数损失 ----
 ADAM_STEPS = 1000            # 已实测前 1000 步稳定(1−F ≈ 1.4e-3);尖峰最早出现在约 1500 步
 ADAM_LR_INIT = 3e-3          # 学习率起点
@@ -180,6 +203,10 @@ def evaluate(logpsi, c, H_pool, E_pool, top_exact, E_top_exact):
     E_P = float(np.real(np.vdot(psi, H_pool @ psi)))
     dE_fit = E_P - E_pool
 
+    if top_exact is None:
+        # 快照模式:构型集就是 S 本身,排序检验无意义,只返回 (a)(b)
+        return dict(fid=fid, infid=1.0 - fid, E_P=E_P, dE_fit=dE_fit, n_eff=n_eff, spread=spread)
+
     # (c) 排序检验:按 |ψ_fit|² 取 top-NS,算子空间精确能量
     p_fit = np.abs(psi) ** 2
     top_fit = np.argsort(-p_fit)[:NS]
@@ -197,6 +224,8 @@ def print_eval(tag, r):
     print(f"[{tag}] 1−F = {r['infid']:.3e}   "
           f"池内能量误差 ΔE_fit = {r['dE_fit']:.4e} (rel {r['dE_fit']/abs(E_REF):.3e})   "
           f"N_eff = {r['n_eff']:.2f}   展宽 = {r['spread']:.1f}")
+    if "E_top_fit" not in r:      # 快照模式没有排序检验
+        return
     print(f"        排序检验:按|ψ_fit|²取top-{NS} 的 E_ex − E_REF = {r['E_top_fit'] - E_REF:.4e}"
           f"   是池内精确基态top-{NS}的 {r['ratio']:.3f} 倍"
           f"   重合 {r['n_common']}/{NS}   捕获|c|²质量 {r['mass_fit']:.7f}")
@@ -209,14 +238,35 @@ if __name__ == "__main__":
     t_start = time.perf_counter()
 
     # ---------------- 1. 池内精确基态 ----------------
-    pool = build_pool(POOL_FACTOR * NS)
-    N_pool = len(pool)
-    print(f"建池完成:{N_pool} 个构型(目标 {POOL_FACTOR}×{NS}),"
-          f"耗时 {time.perf_counter() - t_start:.1f}s")
+    theta_snap = None
+    if SNAP_SRC is None:
+        pool = build_pool(POOL_FACTOR * NS)
+        N_pool = len(pool)
+        print(f"建池完成:{N_pool} 个构型(目标 {POOL_FACTOR}×{NS}),"
+              f"耗时 {time.perf_counter() - t_start:.1f}s")
+    else:
+        # 快照模式:构型集 = 来源 npz 中第 SNAP_IT 轮的 S_{t+1}(训练中 SR 的求和域)
+        from config import _bits_to_intlist
+        src = np.load(SNAP_SRC)
+        k_hit = np.where(src["snap_iter"] == SNAP_IT)[0]
+        assert k_hit.size == 1, f"来源快照轮为 {src['snap_iter'].tolist()},没有第 {SNAP_IT} 轮"
+        k_snap = int(k_hit[0])
+        pool = _bits_to_intlist(src["snap_S"][k_snap])
+        N_pool = len(pool)
+        NS = N_pool                       # 只用于打印;排序检验在此模式下跳过
+        theta_snap = np.asarray(src["snap_theta"][k_snap])
+        print(f"[快照模式] 来源 {SNAP_SRC} 第 {SNAP_IT} 轮:|S| = {N_pool},起点 = {SNAP_INIT}"
+              f"(来源 SEED={int(src['SEED'])})")
+        print(f"[快照模式] 目标 = H 投影到 S 上的精确基态;ΔE_fit = E_S(ψ) − E_exact(S),与 T₂ 同一定义")
 
     H_pool = build_H(pool)
-    v0 = np.random.default_rng(0).standard_normal(N_pool)   # 固定初值 → 可复现
-    w, v = spla.eigsh(H_pool, k=1, which="SA", v0=v0, tol=1e-12, maxiter=50000)
+    if SNAP_SRC is None:
+        v0 = np.random.default_rng(0).standard_normal(N_pool)   # 固定初值 → 可复现
+        w, v = spla.eigsh(H_pool, k=1, which="SA", v0=v0, tol=1e-12, maxiter=50000)
+    else:
+        # |S| = 1024:稠密对角化,精确到机器精度(diag_split 求 E_exact(S) 也是精确对角化)
+        w, v = np.linalg.eigh(H_pool.toarray())
+        w, v = w[:1], v[:, :1]
     E_pool = float(w[0])
     c = v[:, 0].real.copy()
     c = c / np.linalg.norm(c)
@@ -228,19 +278,28 @@ if __name__ == "__main__":
     print(f"池天花板 E_pool − E_REF = {E_pool - E_REF:.4e}  (rel {(E_pool - E_REF)/abs(E_REF):.3e})")
     c2 = c ** 2
     c2_sorted = np.sort(c2)[::-1]
-    for r in (1, 10, 100, NS, min(4 * NS, N_pool)):
+    for r in sorted({1, 10, 100, NS, min(4 * NS, N_pool)}):
         print(f"    |c|² 第 {r:6d} 名 = {c2_sorted[r-1]:.3e}   前 {r} 名累计质量 = {c2_sorted[:r].sum():.7f}")
 
-    # 池内精确基态的 top-NS 及其子空间精确能量(排序检验的基准)
-    top_exact = np.argsort(-c2)[:NS]
-    E_top_exact = subset_energy(H_pool, top_exact)
-    print(f"池内精确基态的 top-{NS}:E_ex − E_REF = {E_top_exact - E_REF:.4e}  "
-          f"(rel {(E_top_exact - E_REF)/abs(E_REF):.3e}),捕获|c|²质量 {c2[top_exact].sum():.7f}")
+    if SNAP_SRC is None:
+        # 池内精确基态的 top-NS 及其子空间精确能量(排序检验的基准)
+        top_exact = np.argsort(-c2)[:NS]
+        E_top_exact = subset_energy(H_pool, top_exact)
+        print(f"池内精确基态的 top-{NS}:E_ex − E_REF = {E_top_exact - E_REF:.4e}  "
+              f"(rel {(E_top_exact - E_REF)/abs(E_REF):.3e}),捕获|c|²质量 {c2[top_exact].sum():.7f}")
+    else:
+        top_exact, E_top_exact = None, None     # 快照模式不做排序检验
 
     # ---------------- 2. 网络与损失 ----------------
     model = ViTNQS(d=net.d, h=net.h, Nl=net.Nl, Np=Np, NL=NL, rngs=nnx.Rngs(SEED))
     graphdef, state = nnx.split(model)
     vec, unravel = jax.flatten_util.ravel_pytree(state)
+    if theta_snap is not None and SNAP_INIT == "snap":
+        # 从训练快照的 θ_t 出发(网络结构须相同);第一阶段 Adam 跳过,直接 L-BFGS
+        assert theta_snap.size == vec.size, f"快照参数个数 {theta_snap.size} ≠ 当前网络 {vec.size}"
+        vec = jnp.asarray(theta_snap, dtype=vec.dtype)
+        ADAM_STEPS = 0
+        print(f"[快照模式] 参数取自快照 θ_{SNAP_IT}(|θ| = {np.linalg.norm(theta_snap):.6f}),跳过 Adam")
     print(f"\n网络:d={net.d}, h={net.h}, Nl={net.Nl}, 实参数数 P={vec.size}, "
           f"初始化=作者方案(线性层 normal(0.01),注意力 xavier_uniform), SEED={SEED}")
 
@@ -312,6 +371,29 @@ if __name__ == "__main__":
         den = jnp.real(jnp.sum(jnp.conj(psi) * psi))
         return 1.0 - num / den
 
+    # 能量目标要用的 (H − E_pool·I),稠密存放(只在 LOSS = "energy" 时建;1024 × 1024 × 8 B = 8 MB)。
+    # 先减去 E_pool 再求 Rayleigh 商:ΔE = ⟨ψ|(H − E_pool)|ψ⟩/⟨ψ|ψ⟩ 直接就是 1e-5 量级的小数,
+    # 避免 E_P ≈ −25.76 与 E_pool 两个大数相减丢有效数字(对 L-BFGS 线搜索的比较尤其重要)。
+    H_shift = (jnp.asarray(H_pool.toarray() - E_pool * np.eye(N_pool)) if LOSS == "energy" else None)
+
+    def energy_gap(vec):
+        """
+        ΔE(θ) = ⟨ψ_P|H_PP − E_pool|ψ_P⟩ / ⟨ψ_P|ψ_P⟩ ≥ 0,第二阶段 L-BFGS 的能量目标(LOSS = "energy")。
+        快照模式下 P = S、E_pool = E_exact(S),于是 ΔE ≡ T₂ = E_S − E_exact(S),
+        与 SR 训练(第 46 项)读的是同一个量;但这里没有 leak(只用 S 内振幅),是 T₂ 本身的直接最小化。
+        H 实对称 ⇒ 分子为实数;对整体归一化与相位严格不变,平移 Re logψ 只为防止 exp 溢出。
+        是参数的确定函数,满足 L-BFGS 线搜索的要求。
+        """
+        lp = forward(vec, x_pool)
+        lp = lp - jax.lax.stop_gradient(jnp.max(jnp.real(lp)))
+        psi = jnp.exp(lp)
+        num = jnp.real(jnp.vdot(psi, H_shift @ psi))
+        den = jnp.real(jnp.vdot(psi, psi))
+        return num / den
+
+    # 第二阶段的目标函数与它在打印中的名字
+    objective, obj_name = (energy_gap, "ΔE") if LOSS == "energy" else (infidelity, "1−F")
+
     forward_jit = jax.jit(forward)
 
     def run_eval(tag, vec_eval, extra=""):
@@ -323,7 +405,7 @@ if __name__ == "__main__":
 
     print("\n========== 监督拟合 ==========")
     r0 = evaluate(forward_jit(vec, x_pool), c, H_pool, E_pool, top_exact, E_top_exact)
-    print_eval("初始(随机网络)", r0)
+    print_eval("初始(快照 θ)" if (theta_snap is not None and SNAP_INIT == "snap") else "初始(随机网络)", r0)
 
     # 全程按真实 1−F 记录最优参数(跨两个阶段)
     best_vec, best_infid, best_tag = vec, float(r0["infid"]), "初始"
@@ -352,18 +434,22 @@ if __name__ == "__main__":
                      f"lr={float(schedule(k)):.2e}  损失 L={float(loss):.3e}  ")
 
     # ---------------- 4. 第二阶段:L-BFGS 最小化真实 1−F ----------------
-    print(f"\n---------- 第二阶段:L-BFGS 最小化真实 1−F,最多 {LBFGS_STEPS} 步 ----------")
+    print(f"\n---------- 第二阶段:L-BFGS 最小化 {obj_name},最多 {LBFGS_STEPS} 步 ----------")
     lbfgs = optax.lbfgs(memory_size=LBFGS_MEMORY)   # 默认带 zoom 线搜索(强 Wolfe 条件)
     lbfgs_state = lbfgs.init(vec)
     # value_and_grad_from_state:复用线搜索末尾已算好的函数值与梯度,避免重复前向
-    lbfgs_value_and_grad = optax.value_and_grad_from_state(infidelity)
+    lbfgs_value_and_grad = optax.value_and_grad_from_state(objective)
+    if LOSS == "energy":
+        # 能量目标:"最优参数"改按 ΔE 挑选,从第二阶段起点重新计;否则会拿 1−F 与 ΔE 两种量混比
+        best_vec, best_infid, best_tag = vec, float(objective(vec)), "L-BFGS 起点"
+        print(f"  起点 ΔE = {best_infid:.4e}")
 
     @jax.jit
     def lbfgs_step(vec, state):
-        """一步 L-BFGS:返回 (新参数, 新状态, 更新前参数处的 1−F)。线搜索在 jit 内部完成。"""
+        """一步 L-BFGS:返回 (新参数, 新状态, 更新前参数处的目标值)。线搜索在 jit 内部完成。"""
         value, grad = lbfgs_value_and_grad(vec, state=state)
         updates, state = lbfgs.update(grad, state, vec, value=value, grad=grad,
-                                      value_fn=infidelity)
+                                      value_fn=objective)
         return optax.apply_updates(vec, updates), state, value
 
     # prev_vec / prev_infid:上一步被接受前的参数及其 1−F,用于判断"上一步是否让 1−F 上升"。
@@ -395,16 +481,17 @@ if __name__ == "__main__":
         vec, lbfgs_state = new_vec, new_state
         if k % LBFGS_EVAL_EVERY == 0:
             run_eval(f"L-BFGS step {k}", prev_vec,
-                     f"1−F={prev_infid:.3e}  累计撤回 {n_reject_total} 次  ")
+                     f"{obj_name}={prev_infid:.3e}  累计撤回 {n_reject_total} 次  ")
 
     # ---------------- 5. 最终结果(1−F 最低的参数)----------------
     rf = evaluate(forward_jit(best_vec, x_pool), c, H_pool, E_pool, top_exact, E_top_exact)
-    print("\n========== 最终结果(1−F 最低的参数)==========")
+    print(f"\n========== 最终结果({obj_name} 最低的参数)==========")
     print(f"最优参数出现在:{best_tag}")
     print(f"第二阶段累计撤回 {n_reject_total} 次")
     print(f"池大小 {N_pool},NS = {NS}")
     print(f"池天花板 E_pool − E_REF                 = {E_pool - E_REF:.4e}")
-    print(f"池内精确基态的 top-{NS}:E_ex − E_REF    = {E_top_exact - E_REF:.4e}")
+    if E_top_exact is not None:           # 快照模式没有排序检验的基准
+        print(f"池内精确基态的 top-{NS}:E_ex − E_REF    = {E_top_exact - E_REF:.4e}")
     print_eval("最终", rf)
     print(f"\n参照:论文 Fig.2(a) 的绝对误差约 256: 1.29e-4 / 512: 3.86e-5 / 1024: 1.29e-5;"
           f"ΔE_fit 应远小于对应值,网络才不构成瓶颈")
