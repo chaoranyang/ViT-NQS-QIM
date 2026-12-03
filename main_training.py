@@ -119,6 +119,9 @@ import sr_jvp as _sr_mod
 SCHED_MODE = _INIT_OVER.pop("sched", "linear")
 assert SCHED_MODE in _sr_mod._SCHED_MODES, f"sched 只能是 {_sr_mod._SCHED_MODES},收到 {SCHED_MODE!r}"
 _sr_mod.SCHED_MODE = SCHED_MODE
+# 逐轮换入追踪(第 63 项,只读诊断):trace=1 时每轮多打印一行 [换入],列出新进入 S 的构型(p 名次、激发深度、|E_loc|、
+# 主邻居是否在 S 内)与 |E_loc| 最大的构型。只在 SR 更新之后另算一遍局部能量,不改变任何训练数值。
+TRACE = _INIT_OVER.pop("trace", "0") not in ("0", "")
 INIT_CFG = _vc.set_init_cfg(**_INIT_OVER)
 
 # 网络初始化种子:可从命令行传入,不传则为 0(VS Code 点运行即种子 0)
@@ -299,6 +302,11 @@ def subspace_iteration(model, S, NS_t, it, ops, timers, tag="iter", freeze=False
     LIT_COUNT[:] += lit_mask.any(axis=0)
     np.maximum(LIT_PMASS, p_S @ lit_mask, out=LIT_PMASS)
 
+    # ---- (6c) 只读诊断:逐轮换入追踪(trace=1,第 63 项)----
+    # 用 SR 同一组 logψ(logpsi_all,共用平移常数)重算 S_next 上的 E_loc,只读,不影响训练。
+    if TRACE:
+        _trace_entries(S, S_next, Se_idx2, logpsi_all, it)
+
     # ---- (7) 本轮监控:与 DMRG 参考能量 E_REF 对照 ----
     # E 已在 S_next 上求得;参数更新要到下一轮前向才生效。
     # 只打印主循环独有的量;λ / lr / N_eff / max|E_loc| / ‖δ‖/‖θ‖ / resid
@@ -317,6 +325,39 @@ def subspace_iteration(model, S, NS_t, it, ops, timers, tag="iter", freeze=False
         f"rel={rel_err:.3e}"
     )
     return model, S_next, E, info, Se_idx2, logpsi_all
+
+
+def _trace_entries(S_old, S_next, Se_idx2, logpsi_all, it):
+    """第 63 项诊断:打印本轮新进入 S 的构型与 |E_loc| 最大的构型(只读)。
+    每个构型给出:p 名次(S_next 内按 |ψ|² 降序)、激发深度 d、|E_loc|、log10 p、
+    主邻居(对 E_loc 贡献最大的 s' ≠ s)是否在 S_next 内、|ψ(s')/ψ(s)|。"""
+    from config import excitation_depth
+    from ham_NO import H_act_on
+    lp = np.asarray(logpsi_all)
+    lpS = np.array([lp[Se_idx2[s]] for s in S_next])
+    pS = np.exp(2 * lpS.real); pS /= pS.sum()
+    order = np.argsort(-pS); rank = np.empty(len(S_next), int); rank[order] = np.arange(1, len(S_next) + 1)
+    pos = {s: a for a, s in enumerate(S_next)}
+
+    def one(a):
+        s = S_next[a]; i = Se_idx2[s]; acc = 0j; best = (0.0, None)
+        for sp, c in H_act_on(s).items():
+            t = c * np.exp(lp[Se_idx2[sp]] - lp[i]); acc += t
+            if sp != s and abs(t) > best[0]:
+                best = (abs(t), sp)
+        sp = best[1]
+        ratio = float(np.exp((lp[Se_idx2[sp]] - lp[i]).real))
+        return (f"#{rank[a]} d{excitation_depth(s)} |E|={abs(acc):.1f} lgp={np.log10(pS[a]):.1f} "
+                f"主邻{'内' if sp in pos else '外'}×{ratio:.1f}"), abs(acc)
+
+    new = [pos[s] for s in set(S_next) - set(S_old)]
+    n_out = len(set(S_old) - set(S_next))
+    descr = [one(a) for a in sorted(new, key=lambda a: rank[a])]
+    # |E_loc| 最大者:只在 |E_loc| 可能大的小振幅构型里找会漏,故对全部 S_next 计算(约等于一次 compute_eloc)
+    allE = [one(a) for a in range(len(S_next))]
+    amax = int(np.argmax([e for _, e in allE]))
+    print(f"          [换入] 第 {it} 轮 新 {len(new)} / 出 {n_out}: " + ("; ".join(d for d, _ in descr) if descr else "—")
+          + f" | max|E_loc|: {allE[amax][0]}{'(新)' if amax in new else ''}")
 
 
 def embed_W(model):
@@ -350,6 +391,8 @@ def run_training():
     name_tag += _vc.init_cfg_tag()            # 非默认读法(第 56 项),如 "-iEmbLecun";默认时为空
     if SCHED_MODE != "linear":
         name_tag += {"geo_lam": "-schedGeoLam", "geo": "-schedGeo"}[SCHED_MODE]   # 第 58 项:调度读法
+    if TRACE:
+        name_tag += "-trace"                  # 第 63 项:逐轮换入追踪(只读诊断)
     diag = SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag)
     # ---- 本次运行生效的全部配置(写进 log 开头,便于事后核对,不必再靠 commit 号去查 hyperpara.py)----
     print(f"[配置] physics: No={physics.No}, Nb={physics.Nb}, t={physics.t}, U={physics.U}, "
