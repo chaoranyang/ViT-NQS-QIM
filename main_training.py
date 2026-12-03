@@ -63,6 +63,9 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
                                          第 9 个参数 "free":从快照的 θ₃₀₀、S₃₀₁ 续训,但 S 照常扩展 / 截断(不冻结,第 55 项),
                                          文件名用 "-res300" 代替 "-frz300";不给或 "frozen" 时同冻结模式。
     python main_training.py 0 301 1024 0 - - 1 full frozen embed=lecun
+    python main_training.py 0 1000 1024 0 sched=geo_lam
+                                         调度读法(第 58 项):sched=geo_lam 为 λ 几何插值、lr 线性;sched=geo 为两者都几何;
+                                         不给时线性(论文字面)。文件名加 "-schedGeoLam" / "-schedGeo"。
                                          形如 key=value 的参数(可写在任意位置,不占位置参数的序号):
                                          初始化 / 归一化读法覆盖(第 56 项读法扫描,交接文档 53- 第 7.8 节),
                                          键为 embed / ff(normal0.01 | lecun)、pos(位置编码标准差)、ln(complex | flax),
@@ -110,6 +113,12 @@ E_REF = -25.761016092729
 import vit_complex as _vc
 _pos_argv, _INIT_OVER = _vc.parse_init_overrides(sys.argv[1:])
 sys.argv = [sys.argv[0]] + _pos_argv
+# 调度读法覆盖(第 58 项):sched=linear / geo_lam / geo,不属于初始化开关,先取出来交给 sr_jvp。
+# 不给时 SCHED_MODE = "linear",与之前逐位相同。
+import sr_jvp as _sr_mod
+SCHED_MODE = _INIT_OVER.pop("sched", "linear")
+assert SCHED_MODE in _sr_mod._SCHED_MODES, f"sched 只能是 {_sr_mod._SCHED_MODES},收到 {SCHED_MODE!r}"
+_sr_mod.SCHED_MODE = SCHED_MODE
 INIT_CFG = _vc.set_init_cfg(**_INIT_OVER)
 
 # 网络初始化种子:可从命令行传入,不传则为 0(VS Code 点运行即种子 0)
@@ -339,6 +348,8 @@ def run_training():
     if ELOC_MODE == "in":
         name_tag += "-ein"                    # 如 "-frz300-lam0.01-ein":力向量只用 S 内局部能量
     name_tag += _vc.init_cfg_tag()            # 非默认读法(第 56 项),如 "-iEmbLecun";默认时为空
+    if SCHED_MODE != "linear":
+        name_tag += {"geo_lam": "-schedGeoLam", "geo": "-schedGeo"}[SCHED_MODE]   # 第 58 项:调度读法
     diag = SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag)
     # ---- 本次运行生效的全部配置(写进 log 开头,便于事后核对,不必再靠 commit 号去查 hyperpara.py)----
     print(f"[配置] physics: No={physics.No}, Nb={physics.Nb}, t={physics.t}, U={physics.U}, "
@@ -357,6 +368,9 @@ def run_training():
     print(f"[配置] SR:      正则 {reg_str};CG {'热启动' if _sr.CG_WARM_START else '冷启动 x0=0'};"
           f"λ 缩放 LAM_SCALE = {_sr.LAM_SCALE:g}{'(论文调度)' if _sr.LAM_SCALE == 1.0 else '(诊断,偏离论文)'};"
           f"力向量 E_loc = {_sr.ELOC_MODE}{'(含 leak,论文写法)' if _sr.ELOC_MODE == 'full' else '(只用 S 内,E_S 严格梯度,诊断)'}")
+    print(f"[配置] 调度:    {_sr.SCHED_MODE}" + {"linear": "(lr、λ 都线性插值,默认)",
+          "geo_lam": "(λ 几何插值、lr 线性,第 58 项读法)", "geo": "(lr、λ 都几何插值,第 58 项读法)"}[_sr.SCHED_MODE]
+          + "".join(f";第 {t} 轮 lr={_sr.schedule(t)[0]:.2e} λ={_sr.schedule(t)[1]:.2e}" for t in (0, 300, 700, train.max_iter - 1)))
     if FREEZE_SRC is not None and RESUME_FREE:
         print(f"[配置] 续训:    来源 {FREEZE_SRC} 第 {FREEZE_IT} 轮快照(θ_{FREEZE_IT} 与 S_{FREEZE_IT + 1});"
               f"第 {FREEZE_IT}–{N_ITER - 1} 轮 S 照常扩展 / 截断(不冻结),lr/λ 按原调度")
@@ -461,7 +475,8 @@ def run_training():
             freeze_src=FREEZE_SRC or "", freeze_it=FREEZE_IT if FREEZE_IT is not None else -1,
             lam_scale=LAM_SCALE, eloc_mode=ELOC_MODE,   # 第 51、52 项的诊断开关
             resume_mode=RESUME_MODE,                    # 第 55 项:快照续训时 S 是否冻结
-            init_cfg=_vc.init_cfg_to_str())             # 第 56 项:初始化 / 归一化读法(JSON)
+            init_cfg=_vc.init_cfg_to_str(),             # 第 56 项:初始化 / 归一化读法(JSON)
+            sched_mode=SCHED_MODE)                      # 第 58 项:调度读法
 
     # ---- 0.3 正式训练的初始子空间 ----
     # S 初始为 ini_config(NS):活性窗口小体系精确基态的 top-NS(见 config.py)。

@@ -71,6 +71,33 @@ DIAG_SHIFT_FIXED = 0.01                    # "scale" 时的常数 ε₂(NetKet S
 # 由 main_training.py 的命令行第 7 个参数设置;只作诊断用(偏离论文)。
 # 物理作用:SR 在 QGT 本征值 σ² 的方向上有效步长 ∝ σ²/(σ² + λ),λ 缩小 → σ² < λ 的"迟钝"方向不再被压住。
 LAM_SCALE = 1.0
+# 调度读法(第 58 项):论文写 "linearly decreasing learning rate from 10⁻¹ to 10⁻³" 与
+# "A linearly decreasing diagonal shift is applied for regularization [10], starting at 10⁻¹ and reducing to 5 × 10⁻⁵"。
+#   "linear"  (默认,第 0–57 项):lr、λ 都按轮数线性插值;
+#   "geo_lam" :λ 按几何(对数线性)插值 λ(t) = λ₀·(λ₁/λ₀)^{t/(T−1)},lr 仍线性。
+#               依据是引用的 [10](Carleo & Troyer)用指数衰减;对数坐标上等比衰减是一条直线。
+#               物理作用:端点不变,前期 λ 与线性几乎相同(第 100 轮为 0.52 倍,保稳定),
+#               后期小得多(第 500 / 700 / 900 轮为 1/22、1/61、1/92),SR 在 σ² < λ 的慢方向上走得更快;
+#   "geo"     :lr 与 λ 都按几何插值(同一措辞的一致读法)。
+# 由 main_training.py 的命令行覆盖 sched=... 设置;默认 "linear" 时数值与之前逐位相同。
+SCHED_MODE = "linear"
+_SCHED_MODES = ("linear", "geo_lam", "geo")
+
+
+def schedule(it):
+    """返回第 it 轮的 (lr, λ)(λ 尚未乘 LAM_SCALE)。按 SCHED_MODE 选线性或几何插值,端点都是论文值。"""
+    progress = it / max(train_cfg.max_iter - 1, 1)
+    lr_lin = train_cfg.lr_init + (train_cfg.lr_final - train_cfg.lr_init) * progress
+    lam_lin = train_cfg.diag_shift_init + (train_cfg.diag_shift_final - train_cfg.diag_shift_init) * progress
+    lr_geo = train_cfg.lr_init * (train_cfg.lr_final / train_cfg.lr_init) ** progress
+    lam_geo = train_cfg.diag_shift_init * (train_cfg.diag_shift_final / train_cfg.diag_shift_init) ** progress
+    if SCHED_MODE == "linear":
+        return lr_lin, lam_lin
+    if SCHED_MODE == "geo_lam":
+        return lr_lin, lam_geo
+    if SCHED_MODE == "geo":
+        return lr_geo, lam_geo
+    raise ValueError(f"未知的 SCHED_MODE {SCHED_MODE!r},可选 {_SCHED_MODES}")
 # SR 力向量用哪种局部能量(第 52 项诊断开关):
 #   "full" = 论文 Eq. S3 写法,E_loc 含 S 外邻居(leak),力 = E_θ = E_S + Re L 的"梯度"(默认,行为不变);
 #   "in"   = 只用 S 内部分,z = E_loc_in − E_S,力 f = 2 O_flatᵀ y_in 是 S 内严格 Rayleigh 商 E_S 的严格梯度
@@ -283,12 +310,8 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
         f = 2.0*(O_flat.T @ y)                          # (P,)
         f_norm = float(np.linalg.norm(f))         # 力向量范数:健康收敛时持续下降
 
-    # ---- 5. 学习率与对角位移线性调度(论文:10⁻¹ → 10⁻³ 与 10⁻¹ → 5×10⁻⁵)----
-    progress = it / max(train_cfg.max_iter - 1, 1)
-    lr = train_cfg.lr_init + (train_cfg.lr_final - train_cfg.lr_init) * progress
-    lam = train_cfg.diag_shift_init + (
-        train_cfg.diag_shift_final - train_cfg.diag_shift_init
-    ) * progress
+    # ---- 5. 学习率与对角位移调度(论文:10⁻¹ → 10⁻³ 与 10⁻¹ → 5×10⁻⁵;插值方式见 SCHED_MODE,默认线性)----
+    lr, lam = schedule(it)
     lam = lam * LAM_SCALE                     # 第 51 项诊断开关;默认 1.0 不改变数值
 
     # ---- 6. 解 (S + λI) x = f:稠密 matvec + 默认容差 + x0(默认冷启动,见 CG_WARM_START)----
