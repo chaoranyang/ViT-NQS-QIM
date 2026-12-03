@@ -59,6 +59,8 @@ vit_complex.py —— 复数版 ViT 神经量子态前向传播
              若作者用多维 kernel 的 DenseGeneral,fan 的算法不同,方差也会不同;
            - 位置编码保持原实现:实部、虚部各 N(0, 0.02²/2);
            - LayerNorm 的 γ = 1、β = 0(Flax 默认)。
+       第 56 项读法扫描:上面"linear layer"的范围、位置编码初值、LayerNorm 写法可由 INIT_CFG 切换
+       (set_init_cfg / 命令行 key=value,见下方"初始化 / 归一化读法开关"),默认值即本条所述现状。
 """
 
 import jax
@@ -70,6 +72,97 @@ from flax import nnx
 # ====================================================================
 LINEAR_INIT = jax.nn.initializers.normal(stddev=0.01)   # embed、ff1、ff2:E|W|² = 1e-4
 ATTN_INIT = jax.nn.initializers.xavier_uniform()        # WQKV、WO:E|W|² = 2/(fan_in+fan_out)
+# Flax nn.Dense 不写 kernel_init 时的默认值:variance_scaling(1, "fan_in", "truncated_normal"),
+# 复数 dtype 下 E|W|² = 1/fan_in(JAX 对截断正态做了方差校正)。读法扫描 E1 / F1 用。
+LECUN_INIT = jax.nn.initializers.lecun_normal()
+
+
+# ====================================================================
+# 初始化 / 归一化读法开关(第 56 项读法扫描,交接文档 53- 第 7.7、7.8 节)
+# ====================================================================
+# 作者邮件只写了"linear layer 用 normal(0.01),qkv 和 projection 用 xavier_uniform";
+# "linear layer"指 embed、FFN 还是两者,位置编码初值,LayerNorm 写法都没有依据。
+# 这些开关在**构造模型时**读取,所以必须在 ViTNQS(...) 之前用 set_init_cfg 设置。
+# 默认值 = 第 33–55 项一直在用的现状,不设置时行为与之前逐位相同。
+#   embed : "normal0.01"(现状) | "lecun"(Flax Dense 默认)    —— 嵌入层权重
+#   ff    : "normal0.01"(现状) | "lecun"                       —— FFN 两层权重
+#   pos   : 位置编码每个复数分量的标准差,E|pos|² = pos²(现状 0.02;0 = 零初始化)
+#   ln    : "complex"(现状:复数 γ/β,ε = 1e-5) | "flax"(Flax nn.LayerNorm 默认:实数 γ/β,ε = 1e-6)
+INIT_CFG_DEFAULT = {"embed": "normal0.01", "ff": "normal0.01", "pos": 0.02, "ln": "complex"}
+INIT_CFG = dict(INIT_CFG_DEFAULT)
+_KERNEL_INITS = {"normal0.01": LINEAR_INIT, "lecun": LECUN_INIT}
+_LN_MODES = ("complex", "flax")
+
+
+def set_init_cfg(**kw):
+    """设置读法开关(只接受上面四个键;值做合法性检查)。返回当前完整配置的副本。"""
+    for key, val in kw.items():
+        assert key in INIT_CFG_DEFAULT, f"未知的初始化开关 {key!r},可选 {list(INIT_CFG_DEFAULT)}"
+        if key in ("embed", "ff"):
+            assert val in _KERNEL_INITS, f"{key} 只能是 {list(_KERNEL_INITS)},收到 {val!r}"
+        elif key == "pos":
+            val = float(val)
+            assert val >= 0.0, f"pos 是标准差,不能为负,收到 {val}"
+        elif key == "ln":
+            assert val in _LN_MODES, f"ln 只能是 {_LN_MODES},收到 {val!r}"
+        INIT_CFG[key] = val
+    return dict(INIT_CFG)
+
+
+def reset_init_cfg():
+    """恢复默认(同一进程里依次构造不同读法的模型时用,如 calib.py)。"""
+    INIT_CFG.clear()
+    INIT_CFG.update(INIT_CFG_DEFAULT)
+
+
+def parse_init_overrides(argv):
+    """把命令行里形如 key=value 的参数挑出来,其余按原顺序作为位置参数返回。
+
+    例:["0", "301", "1024", "embed=lecun", "pos=0.45"] → (["0", "301", "1024"], {"embed": "lecun", "pos": "0.45"})
+    这样各脚本已有的位置参数不受影响,初始化覆盖可以写在任意位置。
+    """
+    pos_args, over = [], {}
+    for a in argv:
+        if "=" in a and not a.startswith("-") and "/" not in a.split("=")[0]:
+            key, val = a.split("=", 1)
+            over[key] = val
+        else:
+            pos_args.append(a)
+    return pos_args, over
+
+
+def init_cfg_tag(cfg=None):
+    """非默认项的文件名后缀,如 "-iEmbLecun-iPos0.45";全为默认时为空串(文件名与之前一致)。"""
+    cfg = INIT_CFG if cfg is None else cfg
+    tag = ""
+    if cfg["embed"] != INIT_CFG_DEFAULT["embed"]:
+        tag += "-iEmb" + cfg["embed"].capitalize()
+    if cfg["ff"] != INIT_CFG_DEFAULT["ff"]:
+        tag += "-iFf" + cfg["ff"].capitalize()
+    if float(cfg["pos"]) != INIT_CFG_DEFAULT["pos"]:
+        tag += f"-iPos{float(cfg['pos']):g}"
+    if cfg["ln"] != INIT_CFG_DEFAULT["ln"]:
+        tag += "-iLn" + cfg["ln"].capitalize()
+    return tag
+
+
+def init_cfg_to_str(cfg=None):
+    """存进 npz 的字符串形式(JSON),供续训 / qgt_spectrum 读回。"""
+    import json
+    cfg = INIT_CFG if cfg is None else cfg
+    return json.dumps({k: cfg[k] for k in INIT_CFG_DEFAULT}, sort_keys=True)
+
+
+def init_cfg_from_npz(d):
+    """从结果 npz 读回读法配置;第 56 项之前的文件没有该字段,视为默认(那时只有现状一种写法)。"""
+    import json
+    if "init_cfg" not in d.files:
+        return dict(INIT_CFG_DEFAULT)
+    cfg = json.loads(str(d["init_cfg"]))
+    out = dict(INIT_CFG_DEFAULT)
+    out.update(cfg)
+    out["pos"] = float(out["pos"])
+    return out
 
 
 def complex_init_split(init_fn, key, shape):
@@ -137,11 +230,23 @@ class ComplexLayerNorm(nnx.Module):
     初始化 γ = 1(实),β = 0,即仿射部分初始为恒等(归一化本身仍起作用,整层不是恒等变换)。
     """
     def __init__(self, d: int):    # ★:x64 下默认 float64
-        self.gamma_re = nnx.Param(jnp.ones(d))     # γ 实部
-        self.gamma_im = nnx.Param(jnp.zeros(d))    # γ 虚部
-        self.beta_re = nnx.Param(jnp.zeros(d))     # β 实部
-        self.beta_im = nnx.Param(jnp.zeros(d))     # β 虚部
-        self.eps = 1e-5
+        # 写法由 INIT_CFG["ln"] 在构造时决定(第 56 项读法扫描):
+        #   "complex"(现状):γ、β 为复数,ε = 1e-5;
+        #   "flax":照 Flax nn.LayerNorm() 默认(param_dtype 不改时 γ、β 为实数,epsilon = 1e-6)。
+        #           实数 γ 只能缩放、不能旋转相位,实数 β 只能平移实部;每层少 2d 个实参数。
+        #           Flax 对复数输入的方差同样是 mean|y|² − |mean y|²,与这里的 mean|y − μ|² 数学上相同。
+        self.mode = INIT_CFG["ln"]
+        if self.mode == "complex":
+            # 创建顺序与第 56 项之前完全相同,保证旧快照的 θ 向量逐位对得上
+            self.gamma_re = nnx.Param(jnp.ones(d))     # γ 实部
+            self.gamma_im = nnx.Param(jnp.zeros(d))    # γ 虚部
+            self.beta_re = nnx.Param(jnp.zeros(d))     # β 实部
+            self.beta_im = nnx.Param(jnp.zeros(d))     # β 虚部
+            self.eps = 1e-5
+        else:
+            self.gamma_re = nnx.Param(jnp.ones(d))     # γ(实数)
+            self.beta_re = nnx.Param(jnp.zeros(d))     # β(实数)
+            self.eps = 1e-6
 
     def __call__(self, y):
         # y: (M, Np, d) 复数
@@ -150,8 +255,11 @@ class ComplexLayerNorm(nnx.Module):
         var = jnp.mean(jnp.abs(yc) ** 2, axis=-1, keepdims=True)  # (M, Np, 1) 实数方差
         yhat = yc / jnp.sqrt(var + self.eps)                  # 除以正实数:相位不变
 
-        gamma = self.gamma_re + 1j * self.gamma_im            # (d,) 复数
-        beta = self.beta_re + 1j * self.beta_im               # (d,) 复数
+        if self.mode == "complex":
+            gamma = self.gamma_re + 1j * self.gamma_im        # (d,) 复数
+            beta = self.beta_re + 1j * self.beta_im           # (d,) 复数
+        else:
+            gamma, beta = self.gamma_re, self.beta_re         # (d,) 实数,广播到复数 yhat 上
         return yhat * gamma + beta                            # (M, Np, d) 复数
 
 
@@ -317,8 +425,11 @@ class ComplexTransformerBlock(nnx.Module):
         self.ln1 = ComplexLayerNorm(d)                 # 注意力前的 Pre-LN
         self.ln2 = ComplexLayerNorm(d)                 # FFN 前的 Pre-LN
         self.attn = ComplexMultiHeadAttention(d, h, rngs=rngs)
-        self.ff1 = ComplexDense(d, 2 * d, kernel_init=LINEAR_INIT, rngs=rngs)   # FFN 第一层:放大到 2d
-        self.ff2 = ComplexDense(2 * d, d, kernel_init=LINEAR_INIT, rngs=rngs)   # FFN 第二层:缩回 d
+        # FFN 初始化由 INIT_CFG["ff"] 决定(默认 normal(0.01);"lecun" = Flax Dense 默认,第 56 项 F1)。
+        # 两种初始化器各消耗 1 个随机 key,所以其余各层的抽签与默认读法逐位相同。
+        ff_init = _KERNEL_INITS[INIT_CFG["ff"]]
+        self.ff1 = ComplexDense(d, 2 * d, kernel_init=ff_init, rngs=rngs)   # FFN 第一层:放大到 2d
+        self.ff2 = ComplexDense(2 * d, d, kernel_init=ff_init, rngs=rngs)   # FFN 第二层:缩回 d
 
     def __call__(self, y):
         # y: (M, Np, d) 复数
@@ -349,19 +460,23 @@ class ViTNQS(nnx.Module):
     def __init__(self, d: int, h: int, Nl: int, Np: int, NL: int, *, rngs: nnx.Rngs):
         #   1. 嵌入层:把每个 patch(长度 NL 的实数 0/1)投影成 d 维复数;
         #      属于"线性层",normal(0.01) 初始化,偏置置零
-        self.embed = ComplexDense(NL, d, kernel_init=LINEAR_INIT, rngs=rngs)
+        #      初始化由 INIT_CFG["embed"] 决定(默认 normal(0.01);"lecun" 为第 56 项 E1 / E2)
+        self.embed = ComplexDense(NL, d, kernel_init=_KERNEL_INITS[INIT_CFG["embed"]], rngs=rngs)
 
         #   2. 可学习位置编码:(Np, d) 也分成实部虚部，各半高斯,小方差
-        #      作者未说明其初始化,保持原实现 E|pos|² = 0.02²(待问)
+        #      作者未说明其初始化,默认保持原实现 E|pos|² = 0.02²(待问);INIT_CFG["pos"] 可改标准差。
         #      注意:嵌入输出幅度 ~0.01·√(占据数),与位置编码同量级,
-        #      第一层 LayerNorm 会把两者之和重新归一化到 O(1)
+        #      第一层 LayerNorm 会把两者之和重新归一化到 O(1)。
+        #      LN 对输入整体缩放不变 ⇒ embed、pos 的 QGT 刚度 ∝ 1/(LN1 输入尺度)²(交接文档 53- 第 7.7 节),
+        #      这正是读法扫描要改的量。pos = 0 时仍照常抽签再乘 0,保持随机流与默认读法对齐。
+        pos_std = float(INIT_CFG["pos"])
         k = rngs.params()
         self.pos_embed_re = nnx.Param(
-            jax.random.normal(k, (Np, d)) * (0.02 / jnp.sqrt(2.0))
+            jax.random.normal(k, (Np, d)) * (pos_std / jnp.sqrt(2.0))
         )
         k = rngs.params()
         self.pos_embed_im = nnx.Param(
-            jax.random.normal(k, (Np, d)) * (0.02 / jnp.sqrt(2.0))
+            jax.random.normal(k, (Np, d)) * (pos_std / jnp.sqrt(2.0))
         )
 
         #   3. Nl 层复数 Transformer 块(nnx.List 追踪子模块参数) 
@@ -445,7 +560,8 @@ if __name__ == '__main__':
     print("\n[初始化自检 1] 大矩阵 (512,512) 的复数统计")
     big = (512, 512)
     for name, init_fn, var_exp in [("normal(0.01)", LINEAR_INIT, 0.01 ** 2),
-                                   ("xavier_uniform", ATTN_INIT, 2.0 / (512 + 512))]:
+                                   ("xavier_uniform", ATTN_INIT, 2.0 / (512 + 512)),
+                                   ("lecun_normal", LECUN_INIT, 1.0 / 512)]:   # 第 56 项:E|W|² = 1/fan_in
         Wr, Wi = complex_init_split(init_fn, jax.random.PRNGKey(7), big)
         var_abs = float(jnp.mean(Wr ** 2 + Wi ** 2))          # E|W|²
         ratio_ri = float(jnp.var(Wr) / jnp.var(Wi))           # 实部/虚部方差比,应 ≈ 1
@@ -455,7 +571,7 @@ if __name__ == '__main__':
         assert abs(ratio_ri - 1) < 0.03, f"{name} 的实部、虚部方差不相等"
         if init_fn is ATTN_INIT:
             assert float(jnp.max(Wr ** 2 + Wi ** 2)) <= 2 * var_exp * (1 + 1e-5), "xavier 超出圆盘半径"
-    print("  ✓ 两种初始化器的复数统计正确")
+    print("  ✓ 三种初始化器的复数统计正确")
 
     # ------------------------------------------------------------------
     # 初始化自检 2:模型内每一层
@@ -477,3 +593,88 @@ if __name__ == '__main__':
         assert b_max == 0.0, f"{nm} 的偏置不为零"
         assert 0.5 < var_abs / var_exp < 1.5, f"{nm} 的 E|W|² 明显偏离期望"
     print("  ✓ 偏置全为零,各层权重方差与作者初始化一致")
+
+    # ------------------------------------------------------------------
+    # 初始化自检 3(第 56 项读法开关):
+    #   ① 默认配置下参数与开关加入前逐位相同(用"构造两次 + 构造过其他读法后再构造"检验确定性与状态不残留);
+    #   ② 每个读法只改它负责的那几块,其余参数逐位相同(随机流对齐);
+    #   ③ 被改的块方差符合预期;ln=flax 少 2d×2×Nl 个参数;
+    #   ④ ln=flax 与 complex 在 γ 实、β = 0 的初值下前向只差 ε(1e-5 vs 1e-6)。
+    # ------------------------------------------------------------------
+    print(f"\n[初始化自检 3] 读法开关(默认 {INIT_CFG_DEFAULT})")
+
+    def build(**kw):
+        reset_init_cfg()
+        set_init_cfg(**kw)
+        m = ViTNQS(d=d, h=h, Nl=Nl, Np=Np, NL=NL, rngs=nnx.Rngs(0))
+        reset_init_cfg()
+        return m
+
+    def flat(m):
+        """{参数路径(元组,如 ('blocks', 0, 'ff1', 'W_re')): 数组},用于逐块比较。"""
+        _, st = nnx.split(m)
+        out = {}
+        for path, v in jax.tree_util.tree_flatten_with_path(st)[0]:
+            key = tuple(getattr(q, "key", getattr(q, "idx", None)) for q in path)
+            out[tuple(k for k in key if k is not None)] = np.asarray(v)
+        return out
+
+    def block_var(params, owner):
+        """某一块(owner = 'embed' / 'ff1' / 'pos_embed' …)权重的 E|·|²(实部² + 虚部² 的平均)。"""
+        re_ = [k for k in params if (owner in k) and k[-1] in ("W_re", "pos_embed_re")]
+        im_ = [k for k in params if (owner in k) and k[-1] in ("W_im", "pos_embed_im")]
+        if owner == "pos_embed":
+            re_, im_ = [("pos_embed_re",)], [("pos_embed_im",)]
+        return float(np.mean(params[re_[0]] ** 2 + params[im_[0]] ** 2))
+
+    import numpy as np
+    base = flat(build())
+    _ = flat(build(embed="lecun"))   # 先构造一个别的读法,确认全局开关不残留
+    again = flat(build())
+    assert base.keys() == again.keys() and all(np.array_equal(base[k], again[k]) for k in base), "默认读法不确定或开关残留"
+    print(f"  ✓ 默认读法可复现,参数块 {len(base)} 个、共 {sum(v.size for v in base.values())} 个实参数")
+
+    # (覆盖, 允许改动的块的拥有者, [(拥有者, 期望 E|·|²)])
+    cases = [
+        (dict(embed="lecun"), {"embed"}, [("embed", 1.0 / NL)]),
+        (dict(ff="lecun"), {"ff1", "ff2"}, [("ff1", 1.0 / d), ("ff2", 1.0 / (2 * d))]),
+        (dict(pos=0.45), {"pos_embed_re", "pos_embed_im"}, [("pos_embed", 0.45 ** 2)]),
+        (dict(pos=1.0), {"pos_embed_re", "pos_embed_im"}, [("pos_embed", 1.0)]),
+        (dict(pos=0.0), {"pos_embed_re", "pos_embed_im"}, [("pos_embed", 0.0)]),
+    ]
+    for kw, owners, checks in cases:
+        var = flat(build(**kw))
+        assert var.keys() == base.keys(), f"{kw} 改变了参数结构"
+        changed = sorted((k for k in base if not np.array_equal(base[k], var[k])), key=str)
+        bad = [k for k in changed if not (owners & set(map(str, k)))]
+        msg = f"  {str(kw):22s} 改动 {len(changed)} 个数组"
+        for owner, v_exp in checks:
+            v = block_var(var, owner)
+            if v_exp == 0.0:
+                assert v == 0.0, f"{kw}:{owner} 应全为零"
+                msg += f";{owner} 全零 ✓"
+            else:
+                msg += f";{owner} E|·|²/期望 = {v / v_exp:.3f}"
+                assert 0.5 < v / v_exp < 1.5, f"{kw}:{owner} 的方差偏离期望"
+        print(msg)
+        assert changed and not bad, f"{kw} 改动了不该动的块: {bad}"
+    print("  ✓ 每个读法只改它负责的块,其余参数逐位相同(随机流对齐)")
+
+    m_c, m_f = build(), build(ln="flax")
+    n_c = sum(v.size for v in flat(m_c).values())
+    n_f = sum(v.size for v in flat(m_f).values())
+    assert n_c - n_f == 2 * d * 2 * Nl, f"ln=flax 应少 {2 * d * 2 * Nl} 个参数,实际少 {n_c - n_f}"
+    lp_c, lp_f = m_c(x), m_f(x)
+    dmax = float(jnp.max(jnp.abs(lp_c - lp_f)))
+    # 把 complex 版的 ε 也改成 1e-6:γ 虚部 = β 虚部 = 0 的初值下两种写法应只差浮点舍入
+    for blk in m_c.blocks:
+        blk.ln1.eps = 1e-6
+        blk.ln2.eps = 1e-6
+    dsame = float(jnp.max(jnp.abs(m_c(x) - lp_f)))
+    print(f"  ln=flax:参数少 {n_c - n_f} 个;与 complex 前向最大差 {dmax:.2e}(ε 1e-5 → 1e-6 的效应:"
+          f"LN1 输入方差只有约 1e-4–1e-3,ε 不可忽略);两边 ε 都取 1e-6 时差 {dsame:.1e}")
+    assert dsame < 1e-4, "同一 ε 下 ln=flax 与 complex 前向不一致"
+    print(f"  文件名后缀示例: {init_cfg_tag(dict(INIT_CFG_DEFAULT, embed='lecun', pos=0.45))!r}、"
+          f"{init_cfg_tag(dict(INIT_CFG_DEFAULT, ln='flax'))!r}、默认 {init_cfg_tag()!r}")
+    print(f"  命令行解析示例: {parse_init_overrides(['0', '301', 'embed=lecun', 'logs/a=b.npz', 'pos=0.45'])}")
+    print("  ✓ 读法开关自检通过")

@@ -56,6 +56,18 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
                                          第 8 个参数:SR 力向量用的局部能量(第 52 项诊断)。"full"(默认)= 论文写法,含 leak;
                                          "in" = 只用 S 内部分,力为 E_S(严格 Rayleigh 商)的严格梯度,文件名再加 "-ein"。
                                          "in" 只能与冻结 S 同时使用(偏离论文 Eq. S3,只作诊断)。
+    python main_training.py 0 1000 1024 0 - - 0.01
+                                         第 5、6 个参数写 "-" = 不冻结(正常协议,S 可变),只用第 7 个参数缩放 λ
+                                         (第 54 项),文件名加 "-lam0.01"。
+    python main_training.py 0 1000 1024 0 logs/train_NS1024_seed0_4e0d913-dirty.npz 300 0.01 full free
+                                         第 9 个参数 "free":从快照的 θ₃₀₀、S₃₀₁ 续训,但 S 照常扩展 / 截断(不冻结,第 55 项),
+                                         文件名用 "-res300" 代替 "-frz300";不给或 "frozen" 时同冻结模式。
+    python main_training.py 0 301 1024 0 - - 1 full frozen embed=lecun
+                                         形如 key=value 的参数(可写在任意位置,不占位置参数的序号):
+                                         初始化 / 归一化读法覆盖(第 56 项读法扫描,交接文档 53- 第 7.8 节),
+                                         键为 embed / ff(normal0.01 | lecun)、pos(位置编码标准差)、ln(complex | flax),
+                                         默认即现状;非默认项在文件名末尾加后缀(如 "-iEmbLecun"、"-iPos0.45"、"-iLnFlax"),
+                                         npz 记录 init_cfg。续训时必须给出与来源相同的覆盖(断言检查)。
 """
 
 import sys
@@ -92,6 +104,14 @@ E_REF = -25.761016092729
 # ====================================================================
 # 运行参数(只属于主训练脚本,不是作者配置,故不放进 hyperpara.py)
 # ====================================================================
+# 初始化 / 归一化读法覆盖(第 56 项):先把命令行里的 key=value 挑出来交给 vit_complex,
+# 再把剩下的参数按原来的位置读取。必须在构造任何 ViTNQS 之前完成(开关在构造时读取)。
+# 不给任何 key=value 时 INIT_CFG 为默认值,训练与之前逐位相同。
+import vit_complex as _vc
+_pos_argv, _INIT_OVER = _vc.parse_init_overrides(sys.argv[1:])
+sys.argv = [sys.argv[0]] + _pos_argv
+INIT_CFG = _vc.set_init_cfg(**_INIT_OVER)
+
 # 网络初始化种子:可从命令行传入,不传则为 0(VS Code 点运行即种子 0)
 SEED = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 # 实际运行轮数:可从命令行第 2 个参数传入,用于冒烟测试提前停止;
@@ -106,8 +126,10 @@ NS_FROM_CLI = len(sys.argv) > 3            # 只用于打印配置时标注来�
 DO_PRETRAIN = (int(sys.argv[4]) != 0) if len(sys.argv) > 4 else False
 # 冻结 S 续训(第 46 项):命令行第 5 个参数 = 来源 npz 路径,第 6 个 = 冻结起点轮数(必须是来源的快照轮)。
 # 不给时 FREEZE_SRC = None,行为与之前完全一样(VS Code 点运行不受影响)。
-FREEZE_SRC = sys.argv[5] if len(sys.argv) > 5 else None
-FREEZE_IT = int(sys.argv[6]) if len(sys.argv) > 6 else None
+# 第 5、6 个参数写 "-" 表示不冻结(第 54 项):参数按位置读取,不冻结时也要占位,才能传后面的 LAM_SCALE。
+_NO_FREEZE = ("-", "none")
+FREEZE_SRC = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] not in _NO_FREEZE else None
+FREEZE_IT = int(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] not in _NO_FREEZE else None
 # λ 整体缩放(第 51 项,诊断用):命令行第 7 个参数,λ(t) = LAM_SCALE × 论文调度;不给时为 1.0(论文调度)。
 # 通过修改 sr_jvp.LAM_SCALE 生效(sr_update 每步读取该模块变量)。
 LAM_SCALE = float(sys.argv[7]) if len(sys.argv) > 7 else 1.0
@@ -118,8 +140,17 @@ if LAM_SCALE != 1.0:
 # 通过修改 sr_jvp.ELOC_MODE 生效。"in" 必须与冻结 S 同用:S 可变时会重演第 34 项的截断贪心爬山与塌缩。
 ELOC_MODE = sys.argv[8] if len(sys.argv) > 8 else "full"
 assert ELOC_MODE in ("full", "in"), f"第 8 个参数只能是 full 或 in,收到 {ELOC_MODE!r}"
+# 从快照续训但 S 照常扩展 / 截断(第 55 项):命令行第 9 个参数 "free"。
+# 冻结模式原本把"载入快照"与"不截断"绑在一起;"free" 只保留前者,用于从训练过的 θ_t 出发检验
+# 正常协议下的某个改动(如 λ × 0.01 从第 0 轮起会早期发散,第 54 项)。不给或 "frozen" 时行为不变。
+RESUME_MODE = sys.argv[9] if len(sys.argv) > 9 else "frozen"
+assert RESUME_MODE in ("frozen", "free"), f"第 9 个参数只能是 frozen 或 free,收到 {RESUME_MODE!r}"
+RESUME_FREE = (RESUME_MODE == "free")
+if RESUME_FREE:
+    assert FREEZE_SRC is not None, "第 9 个参数 free 需要第 5、6 个参数给出来源快照"
 if ELOC_MODE != "full":
-    assert FREEZE_SRC is not None, "ELOC_MODE = in 只能与冻结 S 同时使用(第 5、6 个参数),见第 34 项"
+    assert FREEZE_SRC is not None and not RESUME_FREE, \
+        "ELOC_MODE = in 只能与冻结 S 同时使用(第 5、6 个参数,且第 9 个参数不能是 free),见第 34 项"
     import sr_jvp as _sr_mod
     _sr_mod.ELOC_MODE = ELOC_MODE
 if FREEZE_SRC is not None:
@@ -300,16 +331,21 @@ def run_training():
     # ---- 误差分解诊断器:放在最前面,此后的全部 print(含预训练段)同时写进 logs/ 下的 log 文件 ----
     # 开启预训练时文件名 commit 后加 "-pre",与同 seed 的无预训练结果区分
     # 冻结模式文件名加 "-frz{起点}",与同 seed 的正常训练区分(unique_base_path 另有防重名)
-    name_tag = "-pre" if DO_PRETRAIN else (f"-frz{FREEZE_IT}" if FREEZE_SRC is not None else "")
+    # 续训但不冻结(第 9 个参数 free)用 "-res{起点}",与冻结的 "-frz{起点}" 区分
+    name_tag = "-pre" if DO_PRETRAIN else (
+        (f"-res{FREEZE_IT}" if RESUME_FREE else f"-frz{FREEZE_IT}") if FREEZE_SRC is not None else "")
     if LAM_SCALE != 1.0:
         name_tag += f"-lam{LAM_SCALE:g}"      # 如 "-frz300-lam0.01",与论文调度的结果区分
     if ELOC_MODE == "in":
         name_tag += "-ein"                    # 如 "-frz300-lam0.01-ein":力向量只用 S 内局部能量
+    name_tag += _vc.init_cfg_tag()            # 非默认读法(第 56 项),如 "-iEmbLecun";默认时为空
     diag = SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag)
     # ---- 本次运行生效的全部配置(写进 log 开头,便于事后核对,不必再靠 commit 号去查 hyperpara.py)----
     print(f"[配置] physics: No={physics.No}, Nb={physics.Nb}, t={physics.t}, U={physics.U}, "
           f"J={physics.J}, V={physics.V}, mu={physics.mu}")
     print(f"[配置] net:     d={net.d}, h={net.h}, Nl={net.Nl}")
+    print(f"[配置] 初始化:  embed={INIT_CFG['embed']}, ff={INIT_CFG['ff']}, pos 标准差={INIT_CFG['pos']:g}, "
+          f"LN={INIT_CFG['ln']}" + ("(默认,作者配置 + 现状)" if not _INIT_OVER else f"(读法扫描覆盖 {_INIT_OVER})"))
     print(f"[配置] train:   NS={NS}({'命令行' if NS_FROM_CLI else 'hyperpara'}),max_iter={train.max_iter}, "
           f"lr {train.lr_init}→{train.lr_final}, λ {train.diag_shift_init}→{train.diag_shift_final}")
     pre_str = (f"预训练 开启(NS_PRE={NS_PRE}, N_PRE={N_PRE})" if DO_PRETRAIN
@@ -321,7 +357,10 @@ def run_training():
     print(f"[配置] SR:      正则 {reg_str};CG {'热启动' if _sr.CG_WARM_START else '冷启动 x0=0'};"
           f"λ 缩放 LAM_SCALE = {_sr.LAM_SCALE:g}{'(论文调度)' if _sr.LAM_SCALE == 1.0 else '(诊断,偏离论文)'};"
           f"力向量 E_loc = {_sr.ELOC_MODE}{'(含 leak,论文写法)' if _sr.ELOC_MODE == 'full' else '(只用 S 内,E_S 严格梯度,诊断)'}")
-    if FREEZE_SRC is not None:
+    if FREEZE_SRC is not None and RESUME_FREE:
+        print(f"[配置] 续训:    来源 {FREEZE_SRC} 第 {FREEZE_IT} 轮快照(θ_{FREEZE_IT} 与 S_{FREEZE_IT + 1});"
+              f"第 {FREEZE_IT}–{N_ITER - 1} 轮 S 照常扩展 / 截断(不冻结),lr/λ 按原调度")
+    elif FREEZE_SRC is not None:
         print(f"[配置] 冻结 S:  来源 {FREEZE_SRC} 第 {FREEZE_IT} 轮快照(θ_{FREEZE_IT} 与 S_{FREEZE_IT + 1});"
               f"第 {FREEZE_IT}–{N_ITER - 1} 轮不截断,lr/λ 按原调度")
 
@@ -344,6 +383,8 @@ def run_training():
         src = np.load(FREEZE_SRC)
         assert int(src["SEED"]) == SEED, f"来源 SEED={int(src['SEED'])} 与命令行 SEED={SEED} 不一致"
         assert int(src["NS"]) == NS, f"来源 NS={int(src['NS'])} 与命令行 NS={NS} 不一致"
+        src_cfg = _vc.init_cfg_from_npz(src)
+        assert src_cfg == INIT_CFG, f"来源初始化读法 {src_cfg} 与本次 {INIT_CFG} 不一致(续训时要给出同样的 key=value)"
         k_hit = np.where(src["snap_iter"] == FREEZE_IT)[0]
         assert k_hit.size == 1, f"来源快照轮为 {src['snap_iter'].tolist()},没有第 {FREEZE_IT} 轮"
         k = int(k_hit[0])
@@ -418,7 +459,9 @@ def run_training():
             theta_final=param_vec(model), cg_last_delta=np.asarray(ops.last_delta).copy(),
             # 冻结模式的来源与起点(正常训练为空串 / −1)
             freeze_src=FREEZE_SRC or "", freeze_it=FREEZE_IT if FREEZE_IT is not None else -1,
-            lam_scale=LAM_SCALE, eloc_mode=ELOC_MODE)   # 第 51、52 项的诊断开关
+            lam_scale=LAM_SCALE, eloc_mode=ELOC_MODE,   # 第 51、52 项的诊断开关
+            resume_mode=RESUME_MODE,                    # 第 55 项:快照续训时 S 是否冻结
+            init_cfg=_vc.init_cfg_to_str())             # 第 56 项:初始化 / 归一化读法(JSON)
 
     # ---- 0.3 正式训练的初始子空间 ----
     # S 初始为 ini_config(NS):活性窗口小体系精确基态的 top-NS(见 config.py)。
@@ -440,7 +483,7 @@ def run_training():
         is_snap = (it % EU_EVERY == 0) or (it == N_ITER - 1)
         theta_pre = param_vec(model) if is_snap else None
         model, S_next, E, info, Se_idx2, logpsi_all = subspace_iteration(
-            model, S, NS, it, ops, timers, tag="iter", freeze=S_frozen is not None)
+            model, S, NS, it, ops, timers, tag="iter", freeze=(S_frozen is not None and not RESUME_FREE))
 
         # ---- 误差分解诊断(只读;所有量与 E 对应同一对 (θ_t, S_{t+1}),细节见 diag_split.py)----
         with timers.scope("diag"):

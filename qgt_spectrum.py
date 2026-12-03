@@ -31,6 +31,18 @@ qgt_spectrum.py —— QGT 谱诊断(第 49 项,离线,只读,不改训练)
     python qgt_spectrum.py logs/xxx.npz 300 999      对 npz 中这些快照轮各算一次
     python qgt_spectrum.py logs/xxx.npz 300 --blocks  另做参数块分解(第 50 项,见 block_report)
     结果打印到终端,谱与投影另存 logs/qgt_<npz 名>.npz(已存在则加 _1、_2 …,不覆盖)
+
+第 56 项(读法扫描)补充
+──────────────────────
+· 网络按来源 npz 的 init_cfg 构造(没有该字段的旧文件按默认读法),否则 ln=flax 的 θ 长度对不上。
+· 输出 npz 另存:
+    wfast_in_{t} / wfast_full_{t} :剩余量中每步衰减率 r_i = lr·σ_i²/(σ_i² + λ) ≥ 1/n 的权重份额,
+                                    n 依次为 WFAST_STEPS = (100, 700, 7000);读法扫描的主判据取 n = 700
+                                    (剩下 700 轮内能衰减一个 e 倍),y_in 为 T₂ 口径,y_full 为 SR 实际用的含 leak 剩余量;
+    --blocks 时:blk_names_{t}、blk_n_{t}、blk_rms_{t}、blk_stiff_{t}(tr(S_b)/n_b)、
+                 blk_dng_{t}(λ → 0 所需一阶步的块份额)、blk_dsr_in_{t} / blk_dsr_full_{t}
+                 (SR 实际方向的块份额,分别用 y_in 与 y_full;第 50 项打印的是 y_in 版)。
+    init_cfg:来源的读法配置(JSON)。
 """
 
 import os
@@ -46,6 +58,7 @@ from hyperpara import net, train, Np, NL
 from config import encode_NO, _bits_to_intlist
 from ham_NO import get_conn
 from vit_complex import ViTNQS
+import vit_complex as _vc
 from sr_jvp import SrOps, compute_eloc_split
 
 E_REF = -25.761016092729
@@ -130,6 +143,15 @@ def analyze(ops, theta, S, it):
 # ====================================================================
 RANK_TOL = 1e-14
 DO_BLOCKS = "--blocks" in sys.argv
+WFAST_STEPS = (100, 700, 7000)      # W_fast 的门槛:每步衰减率 ≥ 1/n(第 56 项主判据取 n = 700)
+
+
+def wfast(r, which):
+    """剩余量(which = "c_in" 或 "c_full")中每步衰减率 r_i ≥ 1/n 的权重份额,n 取 WFAST_STEPS。
+    U 含 G 的全部 2NS 个本征向量,Σ_all c_i² = ‖y‖²,所以份额的分母就是 Σ c_i²。"""
+    rate = r["lr"] * r["w"] / (r["w"] + r["lam"])
+    c2 = r[which] ** 2
+    return np.array([np.sum(c2[rate >= 1.0 / n]) / np.sum(c2) for n in WFAST_STEPS])
 
 
 def param_blocks(model):
@@ -212,6 +234,8 @@ def block_report(r, theta, blocks):
     keep = wn > 1e-8
     d_ng = V[:, keep] @ (cn[keep] / sig[keep])                      # λ → 0 的一阶所需步
     d_sr = V @ (sig * cn / (wn + lam))                               # 当前 λ 下 SR 的方向
+    cf = r["c_full"][nz]
+    d_sr_full = V @ (sig * cf / (wn + lam))                          # 同上,但用 SR 实际的含 leak 剩余量(第 56 项)
     print(f"\n消掉剩余量所需的一阶参数改变(λ → 0,σ² > 1e-8)与 SR 实际方向(λ = {lam:.2e})的块分布:")
     print(f"{'块':22s}{'‖δ_ng,b‖²占比%':>16s}{'‖δ_sr,b‖²占比%':>16s}{'‖δ_sr,b‖/‖δ_ng,b‖':>20s}{'‖δ_ng,b‖/‖θ_b‖':>18s}")
     ng2, sr2 = np.sum(d_ng ** 2), np.sum(d_sr ** 2)
@@ -221,6 +245,21 @@ def block_report(r, theta, blocks):
         print(f"{b:22s}{100*a/ng2:16.1f}{100*s_/sr2:16.1f}{np.sqrt(s_/a):20.2e}"
               f"{np.sqrt(a)/max(np.linalg.norm(theta[idx]),1e-300):18.2e}")
     print(f"  整体:‖δ_sr‖/‖δ_ng‖ = {np.sqrt(sr2/ng2):.2e}(1 = 无阻尼),‖δ_ng‖/‖θ‖ = {np.sqrt(ng2)/np.linalg.norm(theta):.2e}")
+
+    # 第 56 项:块统计存盘(读法扫描的对照表由 init_scan_report.py 读取)
+    srf2 = np.sum(d_sr_full ** 2)
+    summ = dict(
+        blk_names=np.array(names),
+        blk_n=np.array([blocks[b].size for b in names]),
+        blk_rms=np.array([np.sqrt(np.mean(theta[blocks[b]] ** 2)) for b in names]),
+        blk_stiff=np.array([np.mean(Skk[blocks[b]]) for b in names]),
+        blk_dng=np.array([np.sum(d_ng[blocks[b]] ** 2) / ng2 for b in names]),
+        blk_dsr_in=np.array([np.sum(d_sr[blocks[b]] ** 2) / sr2 for b in names]),
+        blk_dsr_full=np.array([np.sum(d_sr_full[blocks[b]] ** 2) / srf2 for b in names]))
+    att = [j for j, b in enumerate(names) if b.startswith("attn/") and b.endswith("/W")]
+    print(f"  注意力权重(WQKV/W + WO/W)在 SR 方向中的份额:y_in 版 {100*summ['blk_dsr_in'][att].sum():.1f}%,"
+          f"y_full 版 {100*summ['blk_dsr_full'][att].sum():.1f}%")
+    return summ
 
 
 def report(r, rank_tol):
@@ -268,9 +307,11 @@ if __name__ == "__main__":
     its = [int(a) for a in args[1:]]
     d = np.load(src)
     NS = int(d["NS"])
+    # 按来源的读法配置建网络(第 56 项):ln=flax 参数个数不同;其余读法只影响初值,θ 随后被快照覆盖
+    init_cfg = _vc.set_init_cfg(**_vc.init_cfg_from_npz(d))
     model = ViTNQS(d=net.d, h=net.h, Nl=net.Nl, Np=Np, NL=NL, rngs=nnx.Rngs(0))
     ops = SrOps(model)
-    print(f"[QGT 谱] 来源 {src}  NS = {NS}  P = {ops.P}  快照轮 {its}")
+    print(f"[QGT 谱] 来源 {src}  NS = {NS}  P = {ops.P}  快照轮 {its}  读法 {init_cfg}")
 
     out = {}
     for it in its:
@@ -282,9 +323,15 @@ if __name__ == "__main__":
         S = _bits_to_intlist(d["snap_S"][k])
         r = analyze(ops, theta, S, it)
         report(r, rank_tol=RANK_TOL)
+        wf_in, wf_full = wfast(r, "c_in"), wfast(r, "c_full")
+        print("[W_fast] 每步衰减率 ≥ 1/n 的剩余权重份额(y_in / y_full):" + "  ".join(
+            f"n={n}: {a:.3f} / {b:.3f}" for n, a, b in zip(WFAST_STEPS, wf_in, wf_full)))
+        out[f"wfast_in_{it}"], out[f"wfast_full_{it}"] = wf_in, wf_full
         if DO_BLOCKS:
-            block_report(r, theta, param_blocks(model))
+            summ = block_report(r, theta, param_blocks(model))
             r.pop("V")                                    # 220 MB,不存盘
+            for key, val in summ.items():
+                out[f"{key}_{it}"] = val
         for key in ("w", "c_in", "c_full"):
             out[f"{key}_{it}"] = r[key]
         for key in ("lr", "lam", "E", "E_S", "E_ex_S", "T2", "var_in", "var_full", "delta_ratio"):
@@ -296,5 +343,6 @@ if __name__ == "__main__":
     while os.path.exists(path):
         n += 1
         path = f"{base}_{n}.npz"
-    np.savez(path, src=src, its=np.asarray(its), **out)
+    np.savez(path, src=src, its=np.asarray(its), init_cfg=_vc.init_cfg_to_str(init_cfg),
+             wfast_steps=np.asarray(WFAST_STEPS), **out)
     print(f"\n谱与投影已保存:{path}")
