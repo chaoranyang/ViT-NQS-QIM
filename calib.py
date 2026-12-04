@@ -40,7 +40,8 @@ calib.py —— 作者初始化下的前向体检(只前向、不训练、不调
     python calib.py 5 6        指定种子
     python calib.py 0 1 2 ns=1024 blocks=1 embed=lecun
                                key=value:ns = 子空间大小(默认 hyperpara 的 train.NS);blocks=1 打印第 0 轮块刚度;
-                               其余键(embed / ff / pos / ln)为初始化 / 归一化读法覆盖(第 56 项,见 vit_complex.py)
+                               其余键(embed / ff / pos / ln / final_ln / pos_spin)为初始化 / 归一化读法覆盖
+                               (第 56、65、66 项,见 vit_complex.py)
 """
 
 import sys
@@ -52,7 +53,7 @@ import jax.numpy as jnp
 from flax import nnx
 
 import vit_complex                                  # 注意:下面会 monkeypatch 它的 GELU
-from hyperpara import net, train, Np, NL
+from hyperpara import net, train, physics, Np, NL
 from config import ini_config, encode_NO
 from ham_NO import get_conn
 from sr_jvp import compute_eloc
@@ -98,6 +99,14 @@ def _tracked_gelu(z):
 vit_complex.holomorphic_gelu = _tracked_gelu
 
 
+_B = physics.Nb + 1                 # 每个自旋块的位数
+
+
+def _P_s(v):
+    """自旋翻转:低 B 位(σ=0 块)与高 B 位(σ=1 块)互换(与 sym_check.P_s 相同)。"""
+    return ((v & ((1 << _B) - 1)) << _B) | (v >> _B)
+
+
 # --------------------------------------------------------------------
 # 第 3 步:对一个种子重现主训练第 0 轮的 (1)~(6) 步并统计
 # --------------------------------------------------------------------
@@ -107,7 +116,10 @@ def checkup(seed):
                                rngs=nnx.Rngs(seed))      # 与 main_training.py 相同的构造
 
     # (2.5) LN1 输入尺度:y = embed(x) + pos,每个 token 的 √mean|y − μ|²(与 ComplexLayerNorm 的方差同定义)
-    y0 = model.embed(x_se) + (model.pos_embed_re[...] + 1j * model.pos_embed_im[...])
+    pos0 = model.pos_embed_re[...] + 1j * model.pos_embed_im[...]
+    if model.pos_spin:                                   # 第 66 项:↑↓ 共用时 (2, d) 展开成 (4, d)
+        pos0 = jnp.concatenate([pos0, pos0], axis=0)
+    y0 = model.embed(x_se) + pos0
     yc = y0 - jnp.mean(y0, axis=-1, keepdims=True)
     ln1_scale = float(np.median(np.sqrt(np.asarray(jnp.mean(jnp.abs(yc) ** 2, axis=-1)))))
 
@@ -124,6 +136,14 @@ def checkup(seed):
     prob /= prob.sum()
     top_idx = np.argsort(-prob)[:NS]
     S1 = [Se_list[i] for i in top_idx]
+
+    # (4.5) 自旋翻转对称(第 66 项):P_s 在图片上是 token 行置换 (0,1) ↔ (2,3)
+    #   asym = Se 上 max|logψ(P_s s) − logψ(s)|(精确基态为 0;pos_spin=1 时应到机器精度)
+    #   缺伴 = S1 中自旋伙伴 P_s(s) 不在 S1 的构型数(不计 P_s(s) = s;与 sym_check.py 同口径)
+    lp_flip = np.asarray(model(x_se[:, jnp.array([2, 3, 0, 1]), :]))
+    asym = float(np.max(np.abs(lp_flip - lp_raw)))
+    S1_set = set(S1)
+    n_unpaired = sum(1 for v in S1 if _P_s(v) != v and _P_s(v) not in S1_set)
     pmax = float(prob[top_idx[0]])
     kept = len(set(S0) & set(S1))
 
@@ -167,7 +187,7 @@ def checkup(seed):
 
     return dict(seed=seed, spread=spread, max_im=max_im, max_z=max_z, pmax=pmax,
                 n_eff=n_eff, kept=kept, n_extra=len(extra_list), E0=E0, rel0=rel0,
-                finite=finite, ln1_scale=ln1_scale, stiff=stiff)
+                finite=finite, ln1_scale=ln1_scale, stiff=stiff, asym=asym, n_unpaired=n_unpaired)
 
 
 print(f"\n{'seed':>4}  {'spread':>8}  {'max|Im logψ|':>12}  {'max|z|@GELU':>11}  "
@@ -194,6 +214,8 @@ for r in results:
         bad = True
 if not bad:
     print(f"✓ 所有种子 logψ 有限,GELU 输入 max|z| < {GELU_LIMIT}(erf 级数安全)")
+print("自旋翻转(第 66 项):" + ";".join(
+    f"seed {r['seed']} max|logψ(P_s s) − logψ(s)| = {r['asym']:.1e}、S1 缺伴 {r['n_unpaired']}" for r in results))
 _eps = 1e-5 if INIT_CFG["ln"] == "complex" else 1e-6
 _scales = ", ".join(f"{r['ln1_scale']:.2e}" for r in results)
 print(f"LN1 输入尺度中位数(各种子):{_scales};√ε = {np.sqrt(_eps):.1e}(尺度接近 √ε 时 LN 不再严格缩放不变)")

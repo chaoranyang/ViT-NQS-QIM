@@ -399,7 +399,7 @@ def run_training():
           f"J={physics.J}, V={physics.V}, mu={physics.mu}")
     print(f"[配置] net:     d={net.d}, h={net.h}, Nl={net.Nl}")
     print(f"[配置] 初始化:  embed={INIT_CFG['embed']}, ff={INIT_CFG['ff']}, pos 标准差={INIT_CFG['pos']:g}, "
-          f"LN={INIT_CFG['ln']}, final_ln={INIT_CFG['final_ln']}" + ("(默认,作者配置 + 现状)" if not _INIT_OVER else f"(读法扫描覆盖 {_INIT_OVER})"))
+          f"LN={INIT_CFG['ln']}, final_ln={INIT_CFG['final_ln']}, pos_spin={INIT_CFG['pos_spin']}" + ("(默认,作者配置 + 现状)" if not _INIT_OVER else f"(读法扫描覆盖 {_INIT_OVER})"))
     print(f"[配置] train:   NS={NS}({'命令行' if NS_FROM_CLI else 'hyperpara'}),max_iter={train.max_iter}, "
           f"lr {train.lr_init}→{train.lr_final}, λ {train.diag_shift_init}→{train.diag_shift_final}")
     pre_str = (f"预训练 开启(NS_PRE={NS_PRE}, N_PRE={N_PRE})" if DO_PRETRAIN

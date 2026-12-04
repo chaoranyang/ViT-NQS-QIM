@@ -91,14 +91,18 @@ LECUN_INIT = jax.nn.initializers.lecun_normal()
 #   ln    : "complex"(现状:复数 γ/β,ε = 1e-5) | "flax"(Flax nn.LayerNorm 默认:实数 γ/β,ε = 1e-6)
 #   final_ln : 0(现状:最后一块之后直接 log_cosh) | 1(最后一块之后、log_cosh 之前再加一层 LayerNorm,
 #              即 Pre-LN Transformer 的标准收尾 LN;写法、ε 跟随 ln 开关;第 65 项,交接文档 64- 第 9 节)
-INIT_CFG_DEFAULT = {"embed": "normal0.01", "ff": "normal0.01", "pos": 0.02, "ln": "complex", "final_ln": 0}
+#   pos_spin : 0(现状:4 个 token 各有独立位置编码) | 1(↑↓ 共用:只有"电子行 / 空穴行"两个向量,
+#              展开成 [p_e, p_h, p_e, p_h];网络从结构上精确满足自旋翻转对称 ψ(P_s s) = ψ(s);
+#              第 66 项,交接文档 66- 第 2.5 节)
+INIT_CFG_DEFAULT = {"embed": "normal0.01", "ff": "normal0.01", "pos": 0.02, "ln": "complex", "final_ln": 0,
+                    "pos_spin": 0}
 INIT_CFG = dict(INIT_CFG_DEFAULT)
 _KERNEL_INITS = {"normal0.01": LINEAR_INIT, "lecun": LECUN_INIT}
 _LN_MODES = ("complex", "flax")
 
 
 def set_init_cfg(**kw):
-    """设置读法开关(只接受上面五个键;值做合法性检查)。返回当前完整配置的副本。"""
+    """设置读法开关(只接受上面六个键;值做合法性检查)。返回当前完整配置的副本。"""
     for key, val in kw.items():
         assert key in INIT_CFG_DEFAULT, f"未知的初始化开关 {key!r},可选 {list(INIT_CFG_DEFAULT)}"
         if key in ("embed", "ff"):
@@ -111,6 +115,9 @@ def set_init_cfg(**kw):
         elif key == "final_ln":
             val = int(val)                      # 命令行传进来是字符串 "0" / "1"
             assert val in (0, 1), f"final_ln 只能是 0 或 1,收到 {val}"
+        elif key == "pos_spin":
+            val = int(val)                      # 命令行传进来是字符串 "0" / "1"
+            assert val in (0, 1), f"pos_spin 只能是 0 或 1,收到 {val}"
         INIT_CFG[key] = val
     return dict(INIT_CFG)
 
@@ -151,6 +158,8 @@ def init_cfg_tag(cfg=None):
         tag += "-iLn" + cfg["ln"].capitalize()
     if int(cfg["final_ln"]) != INIT_CFG_DEFAULT["final_ln"]:
         tag += "-iFinLn"
+    if int(cfg["pos_spin"]) != INIT_CFG_DEFAULT["pos_spin"]:
+        tag += "-iPosSpin"
     return tag
 
 
@@ -171,6 +180,7 @@ def init_cfg_from_npz(d):
     out.update(cfg)
     out["pos"] = float(out["pos"])
     out["final_ln"] = int(out["final_ln"])      # 第 65 项之前的文件没有该键,取默认 0
+    out["pos_spin"] = int(out["pos_spin"])      # 第 66 项之前的文件没有该键,取默认 0
     return out
 
 
@@ -479,13 +489,23 @@ class ViTNQS(nnx.Module):
         #      LN 对输入整体缩放不变 ⇒ embed、pos 的 QGT 刚度 ∝ 1/(LN1 输入尺度)²(交接文档 53- 第 7.7 节),
         #      这正是读法扫描要改的量。pos = 0 时仍照常抽签再乘 0,保持随机流与默认读法对齐。
         pos_std = float(INIT_CFG["pos"])
+        #      pos_spin = 1(第 66 项):↑↓ 两组 token 共用位置编码。图片行序是 [↑电子, ↑空穴, ↓电子, ↓空穴]
+        #      (config.encode_NO:第 2α 行电子、2α+1 行空穴,α = 0 为 ↑),自旋翻转 P_s 恰为行置换
+        #      (0,1) ↔ (2,3)。嵌入逐 token 共用、注意力对 token 置换等变、输出头对 token 求和,
+        #      位置编码是网络中唯一的 P_s 破缺源(第 43 项);共用后 logψ(P_s s) = logψ(s) 对任何参数精确成立。
+        #      只存 (Np/2, d):取默认读法同一次抽签的前 Np/2 行(= ↑ 两行),抽签次数不变 ⇒ 其余参数
+        #      与默认逐位相同,↑ 两行的位置编码也与默认相同。只对单轨道(Np = 4)写好了行序。
+        self.pos_spin = bool(INIT_CFG["pos_spin"])
+        if self.pos_spin:
+            assert Np == 4, f"pos_spin=1 只实现了单轨道(Np = 4)的行序,收到 Np = {Np}"
+        n_pos = Np // 2 if self.pos_spin else Np
         k = rngs.params()
         self.pos_embed_re = nnx.Param(
-            jax.random.normal(k, (Np, d)) * (pos_std / jnp.sqrt(2.0))
+            jax.random.normal(k, (Np, d))[:n_pos] * (pos_std / jnp.sqrt(2.0))
         )
         k = rngs.params()
         self.pos_embed_im = nnx.Param(
-            jax.random.normal(k, (Np, d)) * (pos_std / jnp.sqrt(2.0))
+            jax.random.normal(k, (Np, d))[:n_pos] * (pos_std / jnp.sqrt(2.0))
         )
 
         #   3. Nl 层复数 Transformer 块(nnx.List 追踪子模块参数) 
@@ -512,6 +532,9 @@ class ViTNQS(nnx.Module):
 
         #  2. 加位置编码:先组装成复数,再广播相加 
         pos = self.pos_embed_re + 1j * self.pos_embed_im   # (Np, d) 复数,组装在运行时
+        if self.pos_spin:
+            # (2, d) = [p_e, p_h] → (4, d) = [p_e, p_h, p_e, p_h]:↑、↓ 两组 token 拿到同样的位置编码
+            pos = jnp.concatenate([pos, pos], axis=0)
         y = y + pos                                        # (M, Np, d) 复数
 
         #   3. 逐层 Transformer  
@@ -706,8 +729,27 @@ if __name__ == '__main__':
     dfin = float(jnp.max(jnp.abs(build(final_ln=1)(x) - build()(x))))
     print(f"  final_ln=1:原有参数逐位相同,多出 {len(extra)} 个数组共 {4 * d} 个实参数;与默认前向最大差 {dfin:.2e}")
     assert dfin > 1e-6, "final_ln=1 没有改变前向"
+    # pos_spin = 1(第 66 项):只有位置编码变成 (Np/2, d),且等于默认的前 Np/2 行;其余参数逐位相同;
+    #   网络对 P_s(交换 token (0,1) ↔ (2,3))严格对称,而默认网络不对称。
+    if Np == 4:
+        base_s = flat(build(pos_spin=1))
+        assert base_s.keys() == base.keys(), "pos_spin=1 改变了参数块"
+        for kk in base:
+            if "pos_embed" in str(kk):
+                assert base_s[kk].shape == (Np // 2, d) and np.array_equal(base_s[kk], base[kk][:Np // 2]), \
+                    f"pos_spin=1 的 {kk} 应为默认的前 Np/2 行"
+            else:
+                assert np.array_equal(base_s[kk], base[kk]), f"pos_spin=1 改动了 {kk}"
+        x_flip = x[:, jnp.array([2, 3, 0, 1]), :]           # P_s:交换 ↑、↓ 两组 token
+        m_s, m_0 = build(pos_spin=1), build()
+        asym_s = float(jnp.max(jnp.abs(m_s(x_flip) - m_s(x))))
+        asym_0 = float(jnp.max(jnp.abs(m_0(x_flip) - m_0(x))))
+        print(f"  pos_spin=1:只有位置编码变为 {(Np // 2, d)}(= 默认的前两行),其余逐位相同;"
+              f"|logψ(P_s s) − logψ(s)| 最大 {asym_s:.1e}(默认网络 {asym_0:.1e})")
+        assert asym_s < 1e-5 and asym_0 > 1e-4, "pos_spin=1 没有给出精确自旋翻转对称"
     print(f"  文件名后缀示例: {init_cfg_tag(dict(INIT_CFG_DEFAULT, embed='lecun', pos=0.45))!r}、"
           f"{init_cfg_tag(dict(INIT_CFG_DEFAULT, ln='flax'))!r}、{init_cfg_tag(dict(INIT_CFG_DEFAULT, final_ln=1))!r}、"
+          f"{init_cfg_tag(dict(INIT_CFG_DEFAULT, pos_spin=1))!r}、"
           f"默认 {init_cfg_tag()!r}")
     print(f"  命令行解析示例: {parse_init_overrides(['0', '301', 'embed=lecun', 'logs/a=b.npz', 'pos=0.45'])}")
     print("  ✓ 读法开关自检通过")
