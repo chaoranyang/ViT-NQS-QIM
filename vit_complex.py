@@ -42,6 +42,7 @@ vit_complex.py —— 复数版 ViT 神经量子态前向传播
        也没有任何额外可学习参数;直接把最后一层的 (Np, d) 复数表示逐元素过 log[cosh],
        再对 patch 与特征feature两维求和,共 Np×d 个 log_cosh 项(而不是 Np×NL 个)。
        每个 log_cosh 项只作用于一个标量 y[p,f];patch 之间、特征之间的混合全部在 Transformer 块内完成。
+       第 65 项起可用 final_ln = 1 在 log_cosh 前加一层收尾 LayerNorm(默认关闭,见"读法开关")。
 
     7. 【初始化】按作者配置(2026-11-13 确认 Q/K/V 合并与偏置为零):
            线性层(嵌入 embed、FFN 的 ff1/ff2): jax.nn.initializers.normal(stddev=0.01)
@@ -88,14 +89,16 @@ LECUN_INIT = jax.nn.initializers.lecun_normal()
 #   ff    : "normal0.01"(现状) | "lecun"                       —— FFN 两层权重
 #   pos   : 位置编码每个复数分量的标准差,E|pos|² = pos²(现状 0.02;0 = 零初始化)
 #   ln    : "complex"(现状:复数 γ/β,ε = 1e-5) | "flax"(Flax nn.LayerNorm 默认:实数 γ/β,ε = 1e-6)
-INIT_CFG_DEFAULT = {"embed": "normal0.01", "ff": "normal0.01", "pos": 0.02, "ln": "complex"}
+#   final_ln : 0(现状:最后一块之后直接 log_cosh) | 1(最后一块之后、log_cosh 之前再加一层 LayerNorm,
+#              即 Pre-LN Transformer 的标准收尾 LN;写法、ε 跟随 ln 开关;第 65 项,交接文档 64- 第 9 节)
+INIT_CFG_DEFAULT = {"embed": "normal0.01", "ff": "normal0.01", "pos": 0.02, "ln": "complex", "final_ln": 0}
 INIT_CFG = dict(INIT_CFG_DEFAULT)
 _KERNEL_INITS = {"normal0.01": LINEAR_INIT, "lecun": LECUN_INIT}
 _LN_MODES = ("complex", "flax")
 
 
 def set_init_cfg(**kw):
-    """设置读法开关(只接受上面四个键;值做合法性检查)。返回当前完整配置的副本。"""
+    """设置读法开关(只接受上面五个键;值做合法性检查)。返回当前完整配置的副本。"""
     for key, val in kw.items():
         assert key in INIT_CFG_DEFAULT, f"未知的初始化开关 {key!r},可选 {list(INIT_CFG_DEFAULT)}"
         if key in ("embed", "ff"):
@@ -105,6 +108,9 @@ def set_init_cfg(**kw):
             assert val >= 0.0, f"pos 是标准差,不能为负,收到 {val}"
         elif key == "ln":
             assert val in _LN_MODES, f"ln 只能是 {_LN_MODES},收到 {val!r}"
+        elif key == "final_ln":
+            val = int(val)                      # 命令行传进来是字符串 "0" / "1"
+            assert val in (0, 1), f"final_ln 只能是 0 或 1,收到 {val}"
         INIT_CFG[key] = val
     return dict(INIT_CFG)
 
@@ -143,6 +149,8 @@ def init_cfg_tag(cfg=None):
         tag += f"-iPos{float(cfg['pos']):g}"
     if cfg["ln"] != INIT_CFG_DEFAULT["ln"]:
         tag += "-iLn" + cfg["ln"].capitalize()
+    if int(cfg["final_ln"]) != INIT_CFG_DEFAULT["final_ln"]:
+        tag += "-iFinLn"
     return tag
 
 
@@ -162,6 +170,7 @@ def init_cfg_from_npz(d):
     out = dict(INIT_CFG_DEFAULT)
     out.update(cfg)
     out["pos"] = float(out["pos"])
+    out["final_ln"] = int(out["final_ln"])      # 第 65 项之前的文件没有该键,取默认 0
     return out
 
 
@@ -484,6 +493,16 @@ class ViTNQS(nnx.Module):
             [ComplexTransformerBlock(d, h, rngs=rngs) for _ in range(Nl)]
         )
 
+        #   4. 可选的收尾 LayerNorm(INIT_CFG["final_ln"] = 1 时才创建;第 65 项)
+        #      标准 Pre-LN Transformer 在最后一块之后还有一层 LN(块内的 LN 只归一化子层的输入,
+        #      残差流本身从不被归一化)。加上后 log_cosh 收到的每个 token 都是零均值、模平方平均为 1
+        #      (再乘 γ、加 β),输出头的尺度不再随残差流幅度漂移。
+        #      关闭时不创建这个属性:参数树、θ 向量、随机流都与之前逐位相同(LN 本身不抽随机数,
+        #      所以打开时其余参数也逐位相同,只是 θ 多出 4d 个实参数)。
+        self.use_final_ln = bool(INIT_CFG["final_ln"])
+        if self.use_final_ln:
+            self.final_ln = ComplexLayerNorm(d)
+
 
  
     def __call__(self, x):
@@ -498,6 +517,10 @@ class ViTNQS(nnx.Module):
         #   3. 逐层 Transformer  
         for block in self.blocks:
             y = block(y)                      # (M, Np, d) 复数
+
+        #   3.5 可选的收尾 LN(默认关闭)
+        if self.use_final_ln:
+            y = self.final_ln(y)              # (M, Np, d) 复数,每个 token 归一化
 
         #   4. 输出头:对全部 patch × feature 逐元 log[cosh],再求和
         logpsi = jnp.sum(log_cosh(y), axis=(1, 2))    # (M,) 复数,Np×d 项(当前 No=1, d=32 时为 128)
@@ -674,7 +697,17 @@ if __name__ == '__main__':
     print(f"  ln=flax:参数少 {n_c - n_f} 个;与 complex 前向最大差 {dmax:.2e}(ε 1e-5 → 1e-6 的效应:"
           f"LN1 输入方差只有约 1e-4–1e-3,ε 不可忽略);两边 ε 都取 1e-6 时差 {dsame:.1e}")
     assert dsame < 1e-4, "同一 ε 下 ln=flax 与 complex 前向不一致"
+    # final_ln = 1:原有参数逐位相同,只多出 final_ln 的 4d 个实参数;前向确实变了
+    base_f = flat(build(final_ln=1))
+    extra = sorted(set(base_f) - set(base), key=str)
+    assert all(np.array_equal(base[k], base_f[k]) for k in base), "final_ln=1 改动了原有参数"
+    assert all("final_ln" in k for k in extra) and sum(base_f[k].size for k in extra) == 4 * d, \
+        f"final_ln=1 应只多出 4d 个参数,实际多出 {[(k, base_f[k].shape) for k in extra]}"
+    dfin = float(jnp.max(jnp.abs(build(final_ln=1)(x) - build()(x))))
+    print(f"  final_ln=1:原有参数逐位相同,多出 {len(extra)} 个数组共 {4 * d} 个实参数;与默认前向最大差 {dfin:.2e}")
+    assert dfin > 1e-6, "final_ln=1 没有改变前向"
     print(f"  文件名后缀示例: {init_cfg_tag(dict(INIT_CFG_DEFAULT, embed='lecun', pos=0.45))!r}、"
-          f"{init_cfg_tag(dict(INIT_CFG_DEFAULT, ln='flax'))!r}、默认 {init_cfg_tag()!r}")
+          f"{init_cfg_tag(dict(INIT_CFG_DEFAULT, ln='flax'))!r}、{init_cfg_tag(dict(INIT_CFG_DEFAULT, final_ln=1))!r}、"
+          f"默认 {init_cfg_tag()!r}")
     print(f"  命令行解析示例: {parse_init_overrides(['0', '301', 'embed=lecun', 'logs/a=b.npz', 'pos=0.45'])}")
     print("  ✓ 读法开关自检通过")
