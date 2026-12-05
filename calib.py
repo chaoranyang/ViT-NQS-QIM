@@ -216,7 +216,7 @@ if not bad:
     print(f"✓ 所有种子 logψ 有限,GELU 输入 max|z| < {GELU_LIMIT}(erf 级数安全)")
 print("自旋翻转(第 66 项):" + ";".join(
     f"seed {r['seed']} max|logψ(P_s s) − logψ(s)| = {r['asym']:.1e}、S1 缺伴 {r['n_unpaired']}" for r in results))
-_eps = 1e-5 if INIT_CFG["ln"] == "complex" else 1e-6
+_eps = 1e-6 if INIT_CFG["ln"] == "flax" else 1e-5
 _scales = ", ".join(f"{r['ln1_scale']:.2e}" for r in results)
 print(f"LN1 输入尺度中位数(各种子):{_scales};√ε = {np.sqrt(_eps):.1e}(尺度接近 √ε 时 LN 不再严格缩放不变)")
 if DO_BLOCKS:

@@ -94,15 +94,25 @@ LECUN_INIT = jax.nn.initializers.lecun_normal()
 #   pos_spin : 0(现状:4 个 token 各有独立位置编码) | 1(↑↓ 共用:只有"电子行 / 空穴行"两个向量,
 #              展开成 [p_e, p_h, p_e, p_h];网络从结构上精确满足自旋翻转对称 ψ(P_s s) = ψ(s);
 #              第 66 项,交接文档 66- 第 2.5 节)
+#   ln = "reim"  : L2,实部、虚部各自减均值、各自除以标准差,各一套实数 γ(初值 1)、β(初值 0),ε = 1e-5
+#                  (complexPyTorch 的 "naive" 复数归一化;第 68 项,交接文档 66- 第 6.6 节)
+#   ln = "reimh" : 同 reim,但 γ 初值 1/√2:Re、Im 各自单位方差时 E|out|² = 2,乘 1/√2 后回到 1,
+#                  与 L0 / L3 的输出尺度一致(第 68 项:γ = 1 的第 0 级初始分布塌缩,见交接文档)
+#   ln = "white" : L3,Trabelsi et al. "Deep Complex Networks" 的 2×2 白化:用 (Re, Im) 的 2×2 协方差 V
+#                  做 V^{-1/2},再乘每个特征一个 2×2 实对称 Γ(初值 γ_rr = γ_ii = 1/√2, γ_ri = 0)加复数 β,
+#                  ε = 1e-5 加在 V 的对角(第 69 项)
+#   attn_bias : 0(现状) | 1(每个注意力头一个可学习的复数偏置矩阵 B (h, Np, Np),零初始化,
+#               加在 softmax 之前的分数上:s_ij → s_ij + B_ij。论文没有这一项,属于我们的偏离;
+#               第 70 项,交接文档 66- 第 6.2 节)
 INIT_CFG_DEFAULT = {"embed": "normal0.01", "ff": "normal0.01", "pos": 0.02, "ln": "complex", "final_ln": 0,
-                    "pos_spin": 0}
+                    "pos_spin": 0, "attn_bias": 0}
 INIT_CFG = dict(INIT_CFG_DEFAULT)
 _KERNEL_INITS = {"normal0.01": LINEAR_INIT, "lecun": LECUN_INIT}
-_LN_MODES = ("complex", "flax")
+_LN_MODES = ("complex", "flax", "reim", "reimh", "white")
 
 
 def set_init_cfg(**kw):
-    """设置读法开关(只接受上面六个键;值做合法性检查)。返回当前完整配置的副本。"""
+    """设置读法开关(只接受 INIT_CFG_DEFAULT 里的键;值做合法性检查)。返回当前完整配置的副本。"""
     for key, val in kw.items():
         assert key in INIT_CFG_DEFAULT, f"未知的初始化开关 {key!r},可选 {list(INIT_CFG_DEFAULT)}"
         if key in ("embed", "ff"):
@@ -118,6 +128,9 @@ def set_init_cfg(**kw):
         elif key == "pos_spin":
             val = int(val)                      # 命令行传进来是字符串 "0" / "1"
             assert val in (0, 1), f"pos_spin 只能是 0 或 1,收到 {val}"
+        elif key == "attn_bias":
+            val = int(val)
+            assert val in (0, 1), f"attn_bias 只能是 0 或 1,收到 {val}"
         INIT_CFG[key] = val
     return dict(INIT_CFG)
 
@@ -160,6 +173,8 @@ def init_cfg_tag(cfg=None):
         tag += "-iFinLn"
     if int(cfg["pos_spin"]) != INIT_CFG_DEFAULT["pos_spin"]:
         tag += "-iPosSpin"
+    if int(cfg["attn_bias"]) != INIT_CFG_DEFAULT["attn_bias"]:
+        tag += "-iAttnB"
     return tag
 
 
@@ -181,6 +196,7 @@ def init_cfg_from_npz(d):
     out["pos"] = float(out["pos"])
     out["final_ln"] = int(out["final_ln"])      # 第 65 项之前的文件没有该键,取默认 0
     out["pos_spin"] = int(out["pos_spin"])      # 第 66 项之前的文件没有该键,取默认 0
+    out["attn_bias"] = int(out["attn_bias"])    # 第 70 项之前的文件没有该键,取默认 0
     return out
 
 
@@ -262,12 +278,33 @@ class ComplexLayerNorm(nnx.Module):
             self.beta_re = nnx.Param(jnp.zeros(d))     # β 实部
             self.beta_im = nnx.Param(jnp.zeros(d))     # β 虚部
             self.eps = 1e-5
-        else:
+        elif self.mode == "flax":
             self.gamma_re = nnx.Param(jnp.ones(d))     # γ(实数)
             self.beta_re = nnx.Param(jnp.zeros(d))     # β(实数)
             self.eps = 1e-6
+        elif self.mode in ("reim", "reimh"):
+            # L2:实部、虚部当成两个独立的实数 LayerNorm,参数数与 complex 相同(4d)
+            g0 = 1.0 if self.mode == "reim" else 1.0 / jnp.sqrt(2.0)
+            self.g_r = nnx.Param(jnp.full((d,), g0))   # 实部的 γ
+            self.g_i = nnx.Param(jnp.full((d,), g0))   # 虚部的 γ
+            self.b_r = nnx.Param(jnp.zeros(d))         # 实部的 β
+            self.b_i = nnx.Param(jnp.zeros(d))         # 虚部的 β
+            self.eps = 1e-5
+        else:   # "white"
+            # L3:Γ 为每个特征一个 2×2 实对称矩阵 [[γ_rr, γ_ri], [γ_ri, γ_ii]],共 3d 个;β 复数 2d 个
+            # 初值 1/√2:白化后 Re、Im 各自单位方差,|ŷ|² 平均为 2,乘 1/√2 后 E|out|² = 1,与 L0 的输出尺度一致
+            self.g_rr = nnx.Param(jnp.full((d,), 1.0 / jnp.sqrt(2.0)))
+            self.g_ii = nnx.Param(jnp.full((d,), 1.0 / jnp.sqrt(2.0)))
+            self.g_ri = nnx.Param(jnp.zeros(d))
+            self.beta_re = nnx.Param(jnp.zeros(d))
+            self.beta_im = nnx.Param(jnp.zeros(d))
+            self.eps = 1e-5
 
     def __call__(self, y):
+        if self.mode in ("reim", "reimh"):
+            return self._reim(y)
+        if self.mode == "white":
+            return self._white(y)
         # y: (M, Np, d) 复数
         mu = jnp.mean(y, axis=-1, keepdims=True)              # (M, Np, 1) 复数均值
         yc = y - mu                                            # 去均值,仍复数
@@ -280,6 +317,42 @@ class ComplexLayerNorm(nnx.Module):
         else:
             gamma, beta = self.gamma_re, self.beta_re         # (d,) 实数,广播到复数 yhat 上
         return yhat * gamma + beta                            # (M, Np, d) 复数
+
+    def _reim(self, y):
+        """L2:Re、Im 各自做一次普通实数 LayerNorm(各自的均值、方差、γ、β),再拼回复数。
+
+        与 L0 的区别:L0 只除一个正实数,保留每个特征的相位;这里实部、虚部被分别拉伸到单位方差,
+        相位一般会改变(Re、Im 方差不同时)。
+        """
+        def ln_real(u, g, b):
+            mu = jnp.mean(u, axis=-1, keepdims=True)             # (M, Np, 1) 实数
+            uc = u - mu
+            var = jnp.mean(uc ** 2, axis=-1, keepdims=True)      # (M, Np, 1) 实数
+            return uc / jnp.sqrt(var + self.eps) * g + b
+        return ln_real(y.real, self.g_r, self.b_r) + 1j * ln_real(y.imag, self.g_i, self.b_i)
+
+    def _white(self, y):
+        """L3:每个 token 在 d 个特征上算 (Re, Im) 的 2×2 协方差,做 V^{-1/2} 白化,再做 2×2 仿射。
+
+            V = [[V_rr, V_ri], [V_ri, V_ii]] + ε·I,  s = √det V,  t = √(V_rr + V_ii + 2s)
+            V^{-1/2} = 1/(s·t) · [[V_ii + s, −V_ri], [−V_ri, V_rr + s]]
+        推导:2×2 正定矩阵的平方根 √V = (V + s·I)/t(Cayley–Hamilton);det(V + s·I) = s·t²,
+        取逆即得上式。白化后 Re、Im 各自单位方差且互不相关。
+        """
+        mu = jnp.mean(y, axis=-1, keepdims=True)                 # (M, Np, 1) 复数均值
+        yc = y - mu
+        xr, xi = yc.real, yc.imag                                # (M, Np, d) 各实数
+        Vrr = jnp.mean(xr * xr, axis=-1, keepdims=True) + self.eps   # (M, Np, 1)
+        Vii = jnp.mean(xi * xi, axis=-1, keepdims=True) + self.eps
+        Vri = jnp.mean(xr * xi, axis=-1, keepdims=True)
+        s = jnp.sqrt(Vrr * Vii - Vri ** 2)                       # √det V(加 ε 后严格为正)
+        t = jnp.sqrt(Vrr + Vii + 2.0 * s)
+        inv = 1.0 / (s * t)
+        wr = inv * ((Vii + s) * xr - Vri * xi)                   # 白化后的实部
+        wi = inv * (-Vri * xr + (Vrr + s) * xi)                  # 白化后的虚部
+        out_r = self.g_rr * wr + self.g_ri * wi + self.beta_re
+        out_i = self.g_ri * wr + self.g_ii * wi + self.beta_im
+        return out_r + 1j * out_i                                # (M, Np, d) 复数
 
 
 # ====================================================================
@@ -297,7 +370,7 @@ class ComplexMultiHeadAttention(nnx.Module):
 
     按论文 Fig.1(c) 字面的 q·kᵀ 实现(双线性,无厄米共轭)。
     """
-    def __init__(self, d: int, h: int, *, rngs: nnx.Rngs):
+    def __init__(self, d: int, h: int, *, rngs: nnx.Rngs, Np: int = None):
         assert d % h == 0, "隐藏维度 d 必须能被头数 h 整除"
         self.d = d
         self.h = h
@@ -309,6 +382,16 @@ class ComplexMultiHeadAttention(nnx.Module):
         # 输出投影 WO 单独为 (d, d):E|W|² = 1/d。偏置全部置零。
         self.WQKV = ComplexDense(d, 3 * d, kernel_init=ATTN_INIT, rngs=rngs)
         self.WO = ComplexDense(d, d, kernel_init=ATTN_INIT, rngs=rngs)
+        # 可选的注意力偏置(INIT_CFG["attn_bias"] = 1,第 70 项;论文没有,属于我们的偏离):
+        #   每个头一个复数矩阵 B (h, Np, Np),零初始化 ⇒ 初始前向与默认逐位相同,也不消耗随机 key。
+        #   作用:分数 s_ij 原本只能通过 q_i·k_j 依赖构型;B_ij 是不依赖构型、只依赖"哪个 token 看哪个 token"
+        #   的直接参数,梯度 ∂logψ/∂B_ij 不经过 LN 的尺度不变杠杆,用来检验"注意力学得慢"是否是刚度问题。
+        self.use_bias = bool(INIT_CFG["attn_bias"])
+        if self.use_bias:
+            assert Np is not None, "attn_bias=1 需要传入 token 数 Np"
+            dt = jax.dtypes.canonicalize_dtype(jnp.float64)
+            self.bias_re = nnx.Param(jnp.zeros((h, Np, Np), dtype=dt))
+            self.bias_im = nnx.Param(jnp.zeros((h, Np, Np), dtype=dt))
 
     def __call__(self, y):
         # y: (M, Np, d) 复数
@@ -344,6 +427,8 @@ class ComplexMultiHeadAttention(nnx.Module):
         #   注意:不能减去复数(那会改变相位,从而改变结果)。
         # ------------------------------------------------------------
         scores = jnp.einsum('bhnf,bhmf->bhnm', q, k) / jnp.sqrt(self.dk)  # (M,h,Np,Np) 复数
+        if self.use_bias:
+            scores = scores + (self.bias_re + 1j * self.bias_im)          # 广播到 M 维
         scores = scores - jnp.max(scores.real, axis=-1, keepdims=True)    # 仅平移实部
         e = jnp.exp(scores)                                              # 复数指数
         attn = e / jnp.sum(e, axis=-1, keepdims=True)                    # 复数归一化(逐行)
@@ -440,10 +525,10 @@ class ComplexTransformerBlock(nnx.Module):
     FFN 两层属于"线性层",用 normal(0.01) 初始化(作者回复):初始时 FFN 支路幅度很小,
     块的输出主要由跳连接和注意力支路决定。
     """
-    def __init__(self, d: int, h: int, *, rngs: nnx.Rngs):
+    def __init__(self, d: int, h: int, *, rngs: nnx.Rngs, Np: int = None):
         self.ln1 = ComplexLayerNorm(d)                 # 注意力前的 Pre-LN
         self.ln2 = ComplexLayerNorm(d)                 # FFN 前的 Pre-LN
-        self.attn = ComplexMultiHeadAttention(d, h, rngs=rngs)
+        self.attn = ComplexMultiHeadAttention(d, h, rngs=rngs, Np=Np)   # Np 只在 attn_bias=1 时用到
         # FFN 初始化由 INIT_CFG["ff"] 决定(默认 normal(0.01);"lecun" = Flax Dense 默认,第 56 项 F1)。
         # 两种初始化器各消耗 1 个随机 key,所以其余各层的抽签与默认读法逐位相同。
         ff_init = _KERNEL_INITS[INIT_CFG["ff"]]
@@ -510,7 +595,7 @@ class ViTNQS(nnx.Module):
 
         #   3. Nl 层复数 Transformer 块(nnx.List 追踪子模块参数) 
         self.blocks = nnx.List(
-            [ComplexTransformerBlock(d, h, rngs=rngs) for _ in range(Nl)]
+            [ComplexTransformerBlock(d, h, rngs=rngs, Np=Np) for _ in range(Nl)]
         )
 
         #   4. 可选的收尾 LayerNorm(INIT_CFG["final_ln"] = 1 时才创建;第 65 项)
@@ -747,9 +832,58 @@ if __name__ == '__main__':
         print(f"  pos_spin=1:只有位置编码变为 {(Np // 2, d)}(= 默认的前两行),其余逐位相同;"
               f"|logψ(P_s s) − logψ(s)| 最大 {asym_s:.1e}(默认网络 {asym_0:.1e})")
         assert asym_s < 1e-5 and asym_0 > 1e-4, "pos_spin=1 没有给出精确自旋翻转对称"
+    # ln = reim / white(第 68、69 项):非 LN 参数逐位相同;LN 参数数分别为 4d、5d;前向有限;
+    #   white 的输出在每个 token 上 (Re, Im) 协方差 = I/2(γ = 1/√2, β = 0 的初值)
+    for mode, n_per_ln in (("reim", 4 * d), ("white", 5 * d)):
+        pv = flat(build(ln=mode))
+        non_ln_b = {k: v for k, v in base.items() if not any(str(q).startswith("ln") for q in k)}
+        non_ln_v = {k: v for k, v in pv.items() if not any(str(q).startswith("ln") for q in k)}
+        assert non_ln_b.keys() == non_ln_v.keys() and all(np.array_equal(non_ln_b[k], non_ln_v[k]) for k in non_ln_b), \
+            f"ln={mode} 改动了 LN 以外的参数"
+        n_ln = sum(v.size for k, v in pv.items() if any(str(q).startswith("ln") for q in k))
+        assert n_ln == n_per_ln * 2 * Nl, f"ln={mode} 的 LN 参数数应为 {n_per_ln * 2 * Nl},实际 {n_ln}"
+        m_v = build(ln=mode)
+        lp_v = m_v(x)
+        assert bool(jnp.all(jnp.isfinite(lp_v))), f"ln={mode} 前向出现非有限值"
+        reset_init_cfg(); set_init_cfg(ln=mode)
+        ln_t = ComplexLayerNorm(d)
+        reset_init_cfg()
+        yt = jax.random.normal(jax.random.PRNGKey(5), (3, Np, d)) \
+            + 1j * (0.5 * jax.random.normal(jax.random.PRNGKey(6), (3, Np, d)))
+        yt = yt + 0.3j * yt.real         # O(1) 尺度(ε 可忽略);Im 混入 Re ⇒ Re、Im 相关且方差不同,检验白化
+        o = ln_t(yt)
+        orr, oii = jnp.mean(o.real ** 2, -1), jnp.mean(o.imag ** 2, -1)
+        ori = jnp.mean(o.real * o.imag, -1)
+        msg = (f"  ln={mode}:LN 以外逐位相同,LN 参数 {n_ln} 个;与默认前向最大差 "
+               f"{float(jnp.max(jnp.abs(lp_v - m_c(x)))):.2e};测试输入上输出 "
+               f"<Re²> {float(orr.mean()):.3f}, <Im²> {float(oii.mean()):.3f}, <Re·Im> {float(ori.mean()):+.1e}")
+        if mode == "white":
+            assert float(jnp.max(jnp.abs(orr - 0.5))) < 1e-2 and float(jnp.max(jnp.abs(oii - 0.5))) < 1e-2 \
+                and float(jnp.max(jnp.abs(ori))) < 1e-2, "white 输出协方差不是 I/2"
+        else:
+            assert float(jnp.max(jnp.abs(orr - 1))) < 1e-2 and float(jnp.max(jnp.abs(oii - 1))) < 1e-2, \
+                "reim 输出的 Re、Im 方差不是 1"
+        print(msg)
+    # attn_bias = 1(第 70 项):原有参数逐位相同,只多 2·h·Np²·Nl 个零参数;初始前向逐位相同;
+    #   改动偏置后前向确实改变
+    pb = flat(build(attn_bias=1))
+    extra = sorted(set(pb) - set(base), key=str)
+    assert all(np.array_equal(base[k], pb[k]) for k in base), "attn_bias=1 改动了原有参数"
+    assert all("bias_re" in k or "bias_im" in k for k in extra) and \
+        sum(pb[k].size for k in extra) == 2 * h * Np * Np * Nl and all(not pb[k].any() for k in extra), \
+        f"attn_bias=1 应只多出 {2 * h * Np * Np * Nl} 个零参数"
+    m_b = build(attn_bias=1)
+    same = bool(jnp.array_equal(m_b(x), build()(x)))
+    m_b.blocks[0].attn.bias_im.value = m_b.blocks[0].attn.bias_im.value.at[0, 0, 1].set(0.3)
+    dchg = float(jnp.max(jnp.abs(m_b(x) - build()(x))))
+    print(f"  attn_bias=1:原有参数逐位相同,多出 {len(extra)} 个零数组共 {2 * h * Np * Np * Nl} 个实参数;"
+          f"初始前向与默认逐位相同 {same};改 B 后前向差 {dchg:.2e}")
+    assert same and dchg > 1e-6, "attn_bias 的前向检查失败"
     print(f"  文件名后缀示例: {init_cfg_tag(dict(INIT_CFG_DEFAULT, embed='lecun', pos=0.45))!r}、"
           f"{init_cfg_tag(dict(INIT_CFG_DEFAULT, ln='flax'))!r}、{init_cfg_tag(dict(INIT_CFG_DEFAULT, final_ln=1))!r}、"
           f"{init_cfg_tag(dict(INIT_CFG_DEFAULT, pos_spin=1))!r}、"
+          f"{init_cfg_tag(dict(INIT_CFG_DEFAULT, ln='reim'))!r}、{init_cfg_tag(dict(INIT_CFG_DEFAULT, ln='white'))!r}、"
+          f"{init_cfg_tag(dict(INIT_CFG_DEFAULT, attn_bias=1))!r}、"
           f"默认 {init_cfg_tag()!r}")
     print(f"  命令行解析示例: {parse_init_overrides(['0', '301', 'embed=lecun', 'logs/a=b.npz', 'pos=0.45'])}")
     print("  ✓ 读法开关自检通过")
