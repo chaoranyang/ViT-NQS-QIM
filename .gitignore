@@ -229,3 +229,7 @@ complex_time_krylov_NQS_讨论.md
 # ---- 本项目:qgt_spectrum.py 的屏幕输出存档(第 56 项批量运行,logs/ 下,只存在本机)----
 logs/qgt_*_stdout_*.txt
 最后的绝望讨论.md
+uniform_rel0.py
+.gitignore
+.gitignore
+uniform_step.py
