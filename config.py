@@ -279,6 +279,135 @@ def ini_config(NS=None, k=None):
 
 
 # ====================================================================
+# 1c. 逐层外扩的小系统 → S0(ini_config_grow,开关 s0=grow,默认不用)
+# ====================================================================
+# 作者邮件(逐字):"the initial space is generated from a small system that expands outward
+# from the impurity in the NO basis."  ini_config 用的是固定 k = 4 的窗口;这里把"expands outward"
+# 读成逐层外扩:k = 1 → 2 → … → NV,每步只多放开一对格点 (v_k, d_k),每步只在一个小系统
+# (S ∪ N(S),约 13·NS 维)上精确对角化,所以深度 19 的构型也能被生成出来。
+# 与第 38 项"一跳完美截断迭代"的区别:那里从 k = 4 窗口出发、一次放开全部格点;这里格点一层层放开,
+# 并且每个深度保底 m 个构型,刚放开那层的构型不会因振幅最小被截光(否则下一层没有"父构型",外扩卡住)。
+
+def _hcol_cached():
+    """H_act_on 的进程内缓存(外扩过程中同一构型会被反复用到):s → ((s', <s'|H|s>), ...)。"""
+    from ham_NO import H_act_on
+
+    @lru_cache(maxsize=None)
+    def hcol(s):
+        return tuple(H_act_on(s).items())
+    return hcol
+
+
+def _ground_state_on(cfgs, hcol):
+    """H 投影到 cfgs 上的最低本征对(同 project_H + lowest_eig,只是用缓存的 H 列)。"""
+    idx = {s: i for i, s in enumerate(cfgs)}
+    rows, cols, vals = [], [], []
+    for s in cfgs:
+        i = idx[s]
+        for sp_, h in hcol(s):
+            j = idx.get(sp_)
+            if j is not None:
+                rows.append(j); cols.append(i); vals.append(h)
+    n = len(cfgs)
+    H = sp.coo_matrix((vals, (rows, cols)), shape=(n, n)).tocsr()
+    return lowest_eig(0.5 * (H + H.T))
+
+
+def _truncate_protected(pool, c2, depth, NS, m, refs):
+    """
+    把 pool 截断回 NS 个:① 参考构型强制保留;② 每个出现的深度各保底 |c|² 最大的 m 个;③ 余下按 |c|² 填满。
+    pool 不超过 NS 时全部保留。返回按 |c|² 从大到小排好的构型列表。
+    """
+    order = np.argsort(-c2, kind="stable")            # 稳定排序:结果可复现
+    if len(pool) <= NS:
+        return [pool[i] for i in order]
+    keep = [i for i in order if pool[i] in refs]      # ①
+    kept = set(keep)
+    if m > 0:                                         # ②
+        count = {}
+        for i in order:
+            d = depth[i]
+            if d > 0 and count.get(d, 0) < m and i not in kept:
+                count[d] = count.get(d, 0) + 1
+                keep.append(i); kept.add(i)
+    for i in order:                                   # ③
+        if len(keep) >= NS:
+            break
+        if i not in kept:
+            keep.append(i); kept.add(i)
+    keep.sort(key=lambda i: -c2[i])
+    return [pool[i] for i in keep]
+
+
+@lru_cache(maxsize=None)
+def grow_subspace(NS, m, n_inner=10):
+    """
+    逐层外扩生成 S0(带进程内缓存,同一 (NS, m) 只算一次;1024 约一两分钟)。
+
+    过程:
+        k = 1:放开 {杂质, b, v₁, d₁},其余冻结在参考占据;S = 窗口 k = 1 的全部构型(36 个)
+               在其上对角化后按规则截断(36 < NS 时全保留)。
+        k → k+1:再放开 (v_{k+1}, d_{k+1}),重复"候选池 = (S ∪ N(S)) ∩ {深度 ≤ k+1} → 对角化 → 截断回 NS"
+               直到 S 不再变化(最多 n_inner 次)。截断规则见 _truncate_protected(参考态强制、每深度保底 m 个)。
+        k = NV 后得到最终 S。深度 ≤ k ⇔ 构型落在小系统 k 内(冻结格点保持参考占据),用 excitation_depth 判断。
+    返回:
+        (S_sorted, c2_sorted, hist)
+        S_sorted : NS 个构型,按最后一次对角化的 |c|² 从大到小
+        c2_sorted: 对应 |c|²(候选池上归一化)
+        hist     : 每次对角化一条 (k, 内迭代序号, |池|, 池上基态能 E, S 是否变化)
+    """
+    from ham_NO import NV
+    hcol = _hcol_cached()
+    refs = set(_reference_configs())
+    dep = lru_cache(maxsize=None)(excitation_depth)
+    S = enumerate_window(1)
+    hist = []
+    c2_S = None
+    for k in range(1, NV + 1):
+        for it in range(n_inner):
+            pool = set(S)
+            for s in S:
+                for sp_, _ in hcol(s):
+                    if dep(sp_) <= k:
+                        pool.add(sp_)
+            pool = sorted(pool)                       # 固定顺序,对角化可复现
+            E, c = _ground_state_on(pool, hcol)
+            c2 = np.abs(c) ** 2
+            c2 /= c2.sum()
+            depth = [dep(s) for s in pool]
+            S_new = _truncate_protected(pool, c2, depth, NS, m, refs)
+            changed = set(S_new) != set(S)
+            pos = {s: i for i, s in enumerate(pool)}
+            c2_S = np.array([c2[pos[s]] for s in S_new])
+            S = S_new
+            hist.append((k, it, len(pool), E, changed))
+            if not changed:
+                break
+    return tuple(S), c2_S, tuple(hist)
+
+
+def ini_config_grow(NS=None, m=None):
+    """
+    S0 = 逐层外扩小系统的结果(grow_subspace),开关 s0=grow 时代替 ini_config。
+    参数:
+        NS : 子空间大小,默认 hyperpara.train.NS
+        m  : 每个激发深度的保底名额,默认 max(1, NS // 128)(256 / 512 / 1024 → 2 / 4 / 8)
+    """
+    if NS is None:
+        NS = train.NS
+    if m is None:
+        m = default_grow_m(NS)
+    S, _, _ = grow_subspace(NS, m)
+    assert len(S) == NS and len(set(S)) == NS, f"外扩得到 {len(set(S))} 个不同构型,应为 {NS}"
+    return list(S)
+
+
+def default_grow_m(NS):
+    """ini_config_grow 的默认保底名额 m = max(1, NS // 128)。"""
+    return max(1, NS // 128)
+
+
+# ====================================================================
 # 0. 共用工具:大整数列表 → 位矩阵(位 b 对应二进制第 b 位)
 # ====================================================================
 def _intlist_to_bits(Se_list):

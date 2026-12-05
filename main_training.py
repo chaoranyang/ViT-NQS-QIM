@@ -69,6 +69,9 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
     python main_training.py 0 1000 1024 0 sr_w=uniform
                                          SR 求和权重(第 73 项):S 矩阵与力向量对 S 等权(默认 sr_w=p 为 P_θ 加权);
                                          截断与能量读数不变。文件名加 "-srwUnif"。
+    python main_training.py 0 1000 1024 0 s0=grow [s0_m=8]
+                                         初始子空间(第 76 项):逐层外扩小系统(config.ini_config_grow),每个激发深度
+                                         保底 s0_m 个(默认 NS // 128);默认 s0=window 为活性窗口 top-NS。文件名加 "-S0grow"。
                                          形如 key=value 的参数(可写在任意位置,不占位置参数的序号):
                                          初始化 / 归一化读法覆盖(第 56 项读法扫描,交接文档 53- 第 7.8 节),
                                          键为 embed / ff(normal0.01 | lecun)、pos(位置编码标准差)、ln(complex | flax),
@@ -89,6 +92,7 @@ import time
 from hyperpara import physics, net, train, L, Np, NL
 from config import ini_config, encode_NO, K_WINDOW   # 构型初始化(活性窗口)与图片编码
 from config import _intlist_to_bits                  # 大整数构型 → (N, L) 位矩阵(只用于 S 快照存盘)
+from config import ini_config_grow, default_grow_m   # 第 76 项:逐层外扩小系统的 S0(开关 s0=grow)
 from ham_NO import get_conn as _get_conn_raw      # 邻居查询(扩展/补邻用)
 #from ham_NO import H_act_on
 from functools import lru_cache
@@ -130,6 +134,11 @@ _sr_mod.SR_WEIGHT = SR_WEIGHT
 # 逐轮换入追踪(第 63 项,只读诊断):trace=1 时每轮多打印一行 [换入],列出新进入 S 的构型(p 名次、激发深度、|E_loc|、
 # 主邻居是否在 S 内)与 |E_loc| 最大的构型。只在 SR 更新之后另算一遍局部能量,不改变任何训练数值。
 TRACE = _INIT_OVER.pop("trace", "0") not in ("0", "")
+# 初始子空间构造(第 76 项):s0=window(默认,活性窗口 k = K_WINDOW 的 top-NS)/ grow(逐层外扩小系统,
+# config.ini_config_grow,每个激发深度保底 s0_m 个,默认 NS // 128)。不给时与之前逐位相同。
+S0_MODE = _INIT_OVER.pop("s0", "window")
+assert S0_MODE in ("window", "grow"), f"s0 只能是 window / grow,收到 {S0_MODE!r}"
+_S0_M_ARG = _INIT_OVER.pop("s0_m", None)
 INIT_CFG = _vc.set_init_cfg(**_INIT_OVER)
 
 # 网络初始化种子:可从命令行传入,不传则为 0(VS Code 点运行即种子 0)
@@ -141,6 +150,10 @@ N_ITER = min(int(sys.argv[2]), train.max_iter) if len(sys.argv) > 2 else train.m
 # 论文 Fig. 2(a) 的三个 NS 是同一套配置下的三次运行,所以 NS 当作运行参数(和 SEED 一样),hyperpara.py 不改。
 NS = int(sys.argv[3]) if len(sys.argv) > 3 else train.NS
 NS_FROM_CLI = len(sys.argv) > 3            # 只用于打印配置时标注来源
+# 第 76 项:外扩 S0 的每深度保底名额(依赖 NS,所以放在 NS 之后);window 模式记 -1
+S0_M = ((int(_S0_M_ARG) if _S0_M_ARG is not None else default_grow_m(NS))
+        if S0_MODE == "grow" else -1)
+assert S0_MODE == "grow" or _S0_M_ARG is None, "s0_m 只能与 s0=grow 一起给"
 # 是否预训练:命令行第 4 个参数,1 = 开启,不传或 0 = 关闭(第 40 项起默认关闭)。
 # 做成开关而不是注释/取消注释,使"有预训练"与"无预训练"的对照能用同一份代码(同一个 commit)跑出来。
 DO_PRETRAIN = (int(sys.argv[4]) != 0) if len(sys.argv) > 4 else False
@@ -403,7 +416,9 @@ def run_training():
         name_tag += "-srwUnif"                # 第 73 项:SR 对 S 等权
     if TRACE:
         name_tag += "-trace"                  # 第 63 项:逐轮换入追踪(只读诊断)
-    diag = SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag)
+    if S0_MODE == "grow":
+        name_tag += "-S0grow" + ("" if S0_M == default_grow_m(NS) else f"m{S0_M}")   # 第 76 项:外扩 S0
+    diag =SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag)
     # ---- 本次运行生效的全部配置(写进 log 开头,便于事后核对,不必再靠 commit 号去查 hyperpara.py)----
     print(f"[配置] physics: No={physics.No}, Nb={physics.Nb}, t={physics.t}, U={physics.U}, "
           f"J={physics.J}, V={physics.V}, mu={physics.mu}")
@@ -415,6 +430,8 @@ def run_training():
     pre_str = (f"预训练 开启(NS_PRE={NS_PRE}, N_PRE={N_PRE})" if DO_PRETRAIN
                else f"预训练 关闭(NS_PRE={NS_PRE}, N_PRE={N_PRE} 不生效)")
     print(f"[配置] 运行:    SEED={SEED}, N_ITER={N_ITER};{pre_str};窗口 K_WINDOW={K_WINDOW}")
+    print(f"[配置] S0:      " + ("活性窗口 top-NS(默认)" if S0_MODE == "window"
+                                 else f"逐层外扩小系统(s0=grow),每深度保底 m={S0_M}"))
     import sr_jvp as _sr
     reg_str = ("S + λ·I(diag_shift=λ)" if _sr.REG_MODE == "shift"
                else f"S + λ·diag(S) + {_sr.DIAG_SHIFT_FIXED}·I(diag_scale=λ)")
@@ -531,14 +548,21 @@ def run_training():
             resume_mode=RESUME_MODE,                    # 第 55 项:快照续训时 S 是否冻结
             init_cfg=_vc.init_cfg_to_str(),             # 第 56 项:初始化 / 归一化读法(JSON)
             sched_mode=SCHED_MODE,                      # 第 58 项:调度读法
-            sr_weight=SR_WEIGHT)                        # 第 73 项:SR 求和权重
+            sr_weight=SR_WEIGHT,                        # 第 73 项:SR 求和权重
+            s0_mode=S0_MODE, s0_m=S0_M)                 # 第 76 项:初始子空间构造(window 时 s0_m = -1)
 
     # ---- 0.3 正式训练的初始子空间 ----
     # S 初始为 ini_config(NS):活性窗口小体系精确基态的 top-NS(见 config.py)。
     # 必须显式传 NS:不传时 config 会用 hyperpara 的 train.NS,命令行给的 NS 就不生效了。
     # 网络沿用预训练后的参数,第一次截断由预训练过的网络决定。
     # 冻结模式:S 直接取来源快照的 S_{t+1},此后每轮不变。
-    S = ini_config(NS) if S_frozen is None else S_frozen
+    # 第 76 项:s0=grow 时改用逐层外扩小系统(config.ini_config_grow,1024 约几秒到一分钟)。
+    if S_frozen is not None:
+        S = S_frozen
+    elif S0_MODE == "grow":
+        S = ini_config_grow(NS, S0_M)
+    else:
+        S = ini_config(NS)
     # ---- S0 体检:打印 S0 中构型对角能量 ⟨s|H|s⟩ 的 min/中位/max(不是 rel_err)----
     from ham_NO import H_act_on
     diags = sorted(H_act_on(s)[s] for s in S)
