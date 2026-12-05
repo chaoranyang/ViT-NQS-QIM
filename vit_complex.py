@@ -101,6 +101,9 @@ LECUN_INIT = jax.nn.initializers.lecun_normal()
 #   ln = "white" : L3,Trabelsi et al. "Deep Complex Networks" 的 2×2 白化:用 (Re, Im) 的 2×2 协方差 V
 #                  做 V^{-1/2},再乘每个特征一个 2×2 实对称 Γ(初值 γ_rr = γ_ii = 1/√2, γ_ri = 0)加复数 β,
 #                  ε = 1e-5 加在 V 的对角(第 69 项)
+#   ln = "reonly": 只归一化实部(第 74 项,最后的绝望讨论.md 第 2.8 节提议 2):
+#                  ŷ = (Re y − μ_r)/√(σ_r² + ε)·γ + β + i·Im y,虚部不减均值、不缩放、原样通过;
+#                  γ、β 与 complex 相同(复数,初值 1、0,创建顺序相同 ⇒ θ 向量布局与默认一致),ε = 1e-5
 #   attn_bias : 0(现状) | 1(每个注意力头一个可学习的复数偏置矩阵 B (h, Np, Np),零初始化,
 #               加在 softmax 之前的分数上:s_ij → s_ij + B_ij。论文没有这一项,属于我们的偏离;
 #               第 70 项,交接文档 66- 第 6.2 节)
@@ -108,7 +111,7 @@ INIT_CFG_DEFAULT = {"embed": "normal0.01", "ff": "normal0.01", "pos": 0.02, "ln"
                     "pos_spin": 0, "attn_bias": 0}
 INIT_CFG = dict(INIT_CFG_DEFAULT)
 _KERNEL_INITS = {"normal0.01": LINEAR_INIT, "lecun": LECUN_INIT}
-_LN_MODES = ("complex", "flax", "reim", "reimh", "white")
+_LN_MODES = ("complex", "flax", "reim", "reimh", "white", "reonly")
 
 
 def set_init_cfg(**kw):
@@ -271,8 +274,9 @@ class ComplexLayerNorm(nnx.Module):
         #           实数 γ 只能缩放、不能旋转相位,实数 β 只能平移实部;每层少 2d 个实参数。
         #           Flax 对复数输入的方差同样是 mean|y|² − |mean y|²,与这里的 mean|y − μ|² 数学上相同。
         self.mode = INIT_CFG["ln"]
-        if self.mode == "complex":
+        if self.mode in ("complex", "reonly"):
             # 创建顺序与第 56 项之前完全相同,保证旧快照的 θ 向量逐位对得上
+            # (reonly 用同一套复数 γ、β,只改归一化方式,参数布局与默认逐位一致)
             self.gamma_re = nnx.Param(jnp.ones(d))     # γ 实部
             self.gamma_im = nnx.Param(jnp.zeros(d))    # γ 虚部
             self.beta_re = nnx.Param(jnp.zeros(d))     # β 实部
@@ -305,6 +309,8 @@ class ComplexLayerNorm(nnx.Module):
             return self._reim(y)
         if self.mode == "white":
             return self._white(y)
+        if self.mode == "reonly":
+            return self._reonly(y)
         # y: (M, Np, d) 复数
         mu = jnp.mean(y, axis=-1, keepdims=True)              # (M, Np, 1) 复数均值
         yc = y - mu                                            # 去均值,仍复数
@@ -317,6 +323,20 @@ class ComplexLayerNorm(nnx.Module):
         else:
             gamma, beta = self.gamma_re, self.beta_re         # (d,) 实数,广播到复数 yhat 上
         return yhat * gamma + beta                            # (M, Np, d) 复数
+
+    def _reonly(self, y):
+        """第 74 项:只对实部做普通实数 LayerNorm,虚部原样通过,再乘复数 γ、加复数 β 的只作用于归一化后的实部:
+            ŷ = (Re y − μ_r)/√(σ_r² + ε)·γ + β + i·Im y
+        物理 / 数值作用:实部被拉到单位方差(与 L0 同档,|ŷ|² 平均约 1);虚部保持原尺度(初始约 0.02),
+        所以嵌入 / 位置编码虚部的 1/σ_in 杠杆消失,输入侧一半参数的刚度降到与注意力同档。
+        """
+        u = y.real
+        mu = jnp.mean(u, axis=-1, keepdims=True)                 # (M, Np, 1) 实部均值
+        uc = u - mu
+        var = jnp.mean(uc ** 2, axis=-1, keepdims=True)          # (M, Np, 1) 实部方差
+        gamma = self.gamma_re + 1j * self.gamma_im               # (d,) 复数
+        beta = self.beta_re + 1j * self.beta_im                  # (d,) 复数
+        return uc / jnp.sqrt(var + self.eps) * gamma + beta + 1j * y.imag
 
     def _reim(self, y):
         """L2:Re、Im 各自做一次普通实数 LayerNorm(各自的均值、方差、γ、β),再拼回复数。
@@ -864,6 +884,18 @@ if __name__ == '__main__':
             assert float(jnp.max(jnp.abs(orr - 1))) < 1e-2 and float(jnp.max(jnp.abs(oii - 1))) < 1e-2, \
                 "reim 输出的 Re、Im 方差不是 1"
         print(msg)
+    # ln = reonly(第 74 项):全部参数(含 LN)与默认逐位相同;前向有限;测试输入上实部方差 1、虚部原样
+    pr = flat(build(ln="reonly"))
+    assert pr.keys() == base.keys() and all(np.array_equal(pr[k], base[k]) for k in base), "ln=reonly 改动了参数"
+    m_r = build(ln="reonly"); lp_r = m_r(x)
+    assert bool(jnp.all(jnp.isfinite(lp_r))), "ln=reonly 前向出现非有限值"
+    reset_init_cfg(); set_init_cfg(ln="reonly"); ln_t = ComplexLayerNorm(d); reset_init_cfg()
+    yt = jax.random.normal(jax.random.PRNGKey(5), (3, Np, d)) + 1j * (0.5 * jax.random.normal(jax.random.PRNGKey(6), (3, Np, d)))
+    o = ln_t(yt)
+    assert float(jnp.max(jnp.abs(jnp.var(o.real, -1) - 1))) < 1e-3 and bool(jnp.array_equal(o.imag, yt.imag)), \
+        "reonly:实部方差应为 1、虚部应原样通过"
+    print(f"  ln=reonly:参数与默认逐位相同;与默认前向最大差 {float(jnp.max(jnp.abs(lp_r - m_c(x)))):.2e};"
+          f"测试输入上实部方差 {float(jnp.var(o.real, -1).mean()):.4f},虚部逐位原样")
     # attn_bias = 1(第 70 项):原有参数逐位相同,只多 2·h·Np²·Nl 个零参数;初始前向逐位相同;
     #   改动偏置后前向确实改变
     pb = flat(build(attn_bias=1))

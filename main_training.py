@@ -66,6 +66,9 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
     python main_training.py 0 1000 1024 0 sched=geo_lam
                                          调度读法(第 58 项):sched=geo_lam 为 λ 几何插值、lr 线性;sched=geo 为两者都几何;
                                          不给时线性(论文字面)。文件名加 "-schedGeoLam" / "-schedGeo"。
+    python main_training.py 0 1000 1024 0 sr_w=uniform
+                                         SR 求和权重(第 73 项):S 矩阵与力向量对 S 等权(默认 sr_w=p 为 P_θ 加权);
+                                         截断与能量读数不变。文件名加 "-srwUnif"。
                                          形如 key=value 的参数(可写在任意位置,不占位置参数的序号):
                                          初始化 / 归一化读法覆盖(第 56 项读法扫描,交接文档 53- 第 7.8 节),
                                          键为 embed / ff(normal0.01 | lecun)、pos(位置编码标准差)、ln(complex | flax),
@@ -119,6 +122,11 @@ import sr_jvp as _sr_mod
 SCHED_MODE = _INIT_OVER.pop("sched", "linear")
 assert SCHED_MODE in _sr_mod._SCHED_MODES, f"sched 只能是 {_sr_mod._SCHED_MODES},收到 {SCHED_MODE!r}"
 _sr_mod.SCHED_MODE = SCHED_MODE
+# SR 求和权重覆盖(第 73 项):sr_w=p(默认,论文 P_θ 加权)/ uniform(S 上等权,"S 当 MC 样本"的读法)。
+# 不给时 SR_WEIGHT = "p",与之前逐位相同。
+SR_WEIGHT = _INIT_OVER.pop("sr_w", "p")
+assert SR_WEIGHT in _sr_mod._SR_WEIGHTS, f"sr_w 只能是 {_sr_mod._SR_WEIGHTS},收到 {SR_WEIGHT!r}"
+_sr_mod.SR_WEIGHT = SR_WEIGHT
 # 逐轮换入追踪(第 63 项,只读诊断):trace=1 时每轮多打印一行 [换入],列出新进入 S 的构型(p 名次、激发深度、|E_loc|、
 # 主邻居是否在 S 内)与 |E_loc| 最大的构型。只在 SR 更新之后另算一遍局部能量,不改变任何训练数值。
 TRACE = _INIT_OVER.pop("trace", "0") not in ("0", "")
@@ -391,6 +399,8 @@ def run_training():
     name_tag += _vc.init_cfg_tag()            # 非默认读法(第 56 项),如 "-iEmbLecun";默认时为空
     if SCHED_MODE != "linear":
         name_tag += {"geo_lam": "-schedGeoLam", "geo": "-schedGeo"}[SCHED_MODE]   # 第 58 项:调度读法
+    if SR_WEIGHT != "p":
+        name_tag += "-srwUnif"                # 第 73 项:SR 对 S 等权
     if TRACE:
         name_tag += "-trace"                  # 第 63 项:逐轮换入追踪(只读诊断)
     diag = SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag)
@@ -410,7 +420,8 @@ def run_training():
                else f"S + λ·diag(S) + {_sr.DIAG_SHIFT_FIXED}·I(diag_scale=λ)")
     print(f"[配置] SR:      正则 {reg_str};CG {'热启动' if _sr.CG_WARM_START else '冷启动 x0=0'};"
           f"λ 缩放 LAM_SCALE = {_sr.LAM_SCALE:g}{'(论文调度)' if _sr.LAM_SCALE == 1.0 else '(诊断,偏离论文)'};"
-          f"力向量 E_loc = {_sr.ELOC_MODE}{'(含 leak,论文写法)' if _sr.ELOC_MODE == 'full' else '(只用 S 内,E_S 严格梯度,诊断)'}")
+          f"力向量 E_loc = {_sr.ELOC_MODE}{'(含 leak,论文写法)' if _sr.ELOC_MODE == 'full' else '(只用 S 内,E_S 严格梯度,诊断)'};"
+          f"求和权重 {_sr.SR_WEIGHT}{'(P_θ 加权,论文 Eq. S6–S7)' if _sr.SR_WEIGHT == 'p' else '(S 上等权,读法检验,偏离论文文字)'}")
     print(f"[配置] 调度:    {_sr.SCHED_MODE}" + {"linear": "(lr、λ 都线性插值,默认)",
           "geo_lam": "(λ 几何插值、lr 线性,第 58 项读法)", "geo": "(lr、λ 都几何插值,第 58 项读法)"}[_sr.SCHED_MODE]
           + "".join(f";第 {t} 轮 lr={_sr.schedule(t)[0]:.2e} λ={_sr.schedule(t)[1]:.2e}" for t in (0, 300, 700, train.max_iter - 1)))
@@ -519,7 +530,8 @@ def run_training():
             lam_scale=LAM_SCALE, eloc_mode=ELOC_MODE,   # 第 51、52 项的诊断开关
             resume_mode=RESUME_MODE,                    # 第 55 项:快照续训时 S 是否冻结
             init_cfg=_vc.init_cfg_to_str(),             # 第 56 项:初始化 / 归一化读法(JSON)
-            sched_mode=SCHED_MODE)                      # 第 58 项:调度读法
+            sched_mode=SCHED_MODE,                      # 第 58 项:调度读法
+            sr_weight=SR_WEIGHT)                        # 第 73 项:SR 求和权重
 
     # ---- 0.3 正式训练的初始子空间 ----
     # S 初始为 ini_config(NS):活性窗口小体系精确基态的 top-NS(见 config.py)。

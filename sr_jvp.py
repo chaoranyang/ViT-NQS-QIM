@@ -105,7 +105,18 @@ def schedule(it):
 # 只允许与冻结 S 同时使用(main_training.py 中有断言):S 可变时第 34 项的"截断贪心爬山"会让训练塌缩。
 # E_θ、T₁/T₂/T₃ 等诊断量照旧计算,只有力向量 f 改变。由 main_training.py 的命令行第 8 个参数设置。
 ELOC_MODE = "full"
-from ham_NO import H_act_on                # 矩阵元与邻居查询(CPU 侧)
+# SR 求和权重(第 73 项读法检验;交接文档 66- 第 7.8 节、最后的绝望讨论.md 第 2.10 节):
+#   "p"       (默认,论文补充材料 Eq. S6–S7):S 矩阵、力向量都按 P_θ(s) = |ψ|²/Σ_S|ψ|² 加权,
+#             相当于 NetKet FullSumState 把求和域限制在 S 上;
+#   "uniform" :把 S 的 NS 个构型当作 NetKet MCState 的"样本",S 矩阵与力向量对 S 等权(w = 1/NS)。
+#             力 f = 2 Re⟨(O − ⟨O⟩_w)*(E_loc − E_w)⟩_w,E_w = Re mean_S E_loc(含 leak);
+#             它是"S 上 E_loc 等权平均"的梯度,不是 E_θ 的梯度,驻点不同。
+#             物理作用:尾部 / 边界构型 p ~ 1e-5,等权后权重 1/NS ~ 1e-3,对应方向的 QGT 本征值放大约 100 倍,
+#             不再被 λ 压住。截断仍按 |ψ_θ|²,能量读数 E(= E_θ)仍按 P_θ 加权,与论文口径一致。
+# 由 main_training.py 的命令行覆盖 sr_w=uniform 设置;默认 "p" 时数值与之前逐位相同。
+SR_WEIGHT = "p"
+_SR_WEIGHTS = ("p", "uniform")
+from ham_NO import H_act_on               # 矩阵元与邻居查询(CPU 侧)
 
 
 # ====================================================================
@@ -288,9 +299,19 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
 
     # ---- 4. 中心化 + √p 缩放(NetKet center=True, _sqrt_rescale=True)----
     with timers.scope("geom"):
-        mu = np.tensordot(p, O, axes=([0], [0]))  # (2, P) pdf 加权均值 ⟨O⟩
+        # SR 求和权重 w:默认 w = p(论文);SR_WEIGHT = "uniform" 时 w = 1/NS(见文件头 SR_WEIGHT 说明)。
+        # 默认分支 w 就是 p 本身,下面的运算与之前逐位相同。
+        if SR_WEIGHT == "p":
+            w = p
+        elif SR_WEIGHT == "uniform":
+            assert ELOC_MODE == "full", "SR_WEIGHT = uniform 只与 ELOC_MODE = full 搭配"
+            w = np.full(NS_l, 1.0 / NS_l)
+        else:
+            raise ValueError(f"未知的 SR_WEIGHT {SR_WEIGHT!r},可选 {_SR_WEIGHTS}")
+        E_w = float(np.real(np.sum(w * E_loc)))  # w 加权的能量(默认时 = E;等权时只作记录和力向量中心)
+        mu = np.tensordot(w, O, axes=([0], [0]))  # (2, P) 加权均值 ⟨O⟩_w
         O_c = O - mu[None, :, :]                  # 中心化
-        O_s = O_c * np.sqrt(p)[:, None, None]     # √p 缩放
+        O_s = O_c * np.sqrt(w)[:, None, None]     # √w 缩放
         # (NS, 2, P) 先 transpose 成 (2, NS, P) 再展平:行序变为
         # [Re₀..Re_{NS−1}, Im₀..Im_{NS−1}],与 y 的分块排列严格配对。
         # 直接 reshape 会得到交错序 [Re₀, Im₀, Re₁, Im₁, ...],
@@ -304,9 +325,11 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
             # 第 52 项:只用 S 内局部能量 → f 为 E_S(严格 Rayleigh 商)的严格梯度,leak 不进入力向量。
             # Σ p E_loc_in = E_S 为实数(H 厄米),中心化交叉项 2·Im⟨O_k⟩·Im⟨E_loc_in⟩ 在舍入内为 0。
             z = E_loc_in - E_S
+        elif SR_WEIGHT == "uniform":
+            z = E_loc - E_w                       # 等权:以等权平均能量为中心
         else:
             z = E_loc - E
-        y = np.concatenate([np.sqrt(p) * np.real(z), np.sqrt(p) * np.imag(z)])
+        y = np.concatenate([np.sqrt(w) * np.real(z), np.sqrt(w) * np.imag(z)])
         f = 2.0*(O_flat.T @ y)                          # (P,)
         f_norm = float(np.linalg.norm(f))         # 力向量范数:健康收敛时持续下降
 
@@ -364,7 +387,8 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
     print(f"          [SR] λ={lam:.2e} lr={lr:.2e} N_eff={neff:.1f} "
           f"spread(S)={spread_S:.1f} max|E_loc|={max_eloc:.1f} "
           f"‖δ‖/‖θ‖={delta_ratio:.2e} resid={resid:.1e}{flag}"
-          f"√Var={var_eloc**0.5:.1e} massS={mass_S:.3f} cg={cg_info}{flag}")
+          f"√Var={var_eloc**0.5:.1e} massS={mass_S:.3f} cg={cg_info}{flag}"
+          + (f" E_w={E_w:.10f}" if SR_WEIGHT != "p" else ""))   # 等权时另记等权平均能量;默认输出不变
 
     # ---- 8. 参数更新:θ ← θ − η·x(NetKet 原样,无任何拦截)----
     model_new = nnx.merge(ops.graphdef, ops.unravel(vec - lr * delta))
@@ -382,6 +406,7 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
         "mass_S": mass_S,          # 诊断:子空间覆盖度
         "var_eloc": var_eloc,      # 诊断:波函数质量(精确 GS 处 → 0)
         "f_norm": f_norm,          # 诊断:优化是否还在推进
+        "E_w": E_w,                # SR 权重下的能量(默认 = E;等权时 = Re mean_S E_loc)
         "cg_info": cg_info,        # 当前恒为 -1(cg 的 info 为 None),不反映收敛,见 resid
         # —— 能量分拆诊断量(全部对应本轮更新前的 θ 与本轮的 S,与 E 同一对)——
         "E_S": E_S,                # S 内严格 Rayleigh 商(实部)
