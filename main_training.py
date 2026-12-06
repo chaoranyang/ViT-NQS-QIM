@@ -69,6 +69,9 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
     python main_training.py 0 1000 1024 0 sr_w=uniform
                                          SR 求和权重(第 73 项):S 矩阵与力向量对 S 等权(默认 sr_w=p 为 P_θ 加权);
                                          截断与能量读数不变。文件名加 "-srwUnif"。
+    python main_training.py 0 1000 1024 0 reg=rel
+                                         正则读法(第 79 项):reg=rel 解 (S + λ·diag S) x = f(引文 [10] 原式);
+                                         reg=scale 为第 45 项的 NetKet diag_scale 读法;不给时 S + λI。文件名加 "-regRel" / "-regScale"。
     python main_training.py 0 1000 1024 0 s0=grow [s0_m=8]
                                          初始子空间(第 76 项):逐层外扩小系统(config.ini_config_grow),每个激发深度
                                          保底 s0_m 个(默认 NS // 128);默认 s0=window 为活性窗口 top-NS。文件名加 "-S0grow"。
@@ -131,6 +134,11 @@ _sr_mod.SCHED_MODE = SCHED_MODE
 SR_WEIGHT = _INIT_OVER.pop("sr_w", "p")
 assert SR_WEIGHT in _sr_mod._SR_WEIGHTS, f"sr_w 只能是 {_sr_mod._SR_WEIGHTS},收到 {SR_WEIGHT!r}"
 _sr_mod.SR_WEIGHT = SR_WEIGHT
+# 正则读法覆盖(第 79 项):reg=shift(默认,S + λI)/ scale(第 45 项,NetKet diag_scale + ε₂ 底)/
+# rel(引文 [10] 原式 S + λ·diag S)。不给时 REG_MODE = "shift",与之前逐位相同。
+REG_MODE = _INIT_OVER.pop("reg", "shift")
+assert REG_MODE in _sr_mod._REG_MODES, f"reg 只能是 {_sr_mod._REG_MODES},收到 {REG_MODE!r}"
+_sr_mod.REG_MODE = REG_MODE
 # 逐轮换入追踪(第 63 项,只读诊断):trace=1 时每轮多打印一行 [换入],列出新进入 S 的构型(p 名次、激发深度、|E_loc|、
 # 主邻居是否在 S 内)与 |E_loc| 最大的构型。只在 SR 更新之后另算一遍局部能量,不改变任何训练数值。
 TRACE = _INIT_OVER.pop("trace", "0") not in ("0", "")
@@ -414,6 +422,8 @@ def run_training():
         name_tag += {"geo_lam": "-schedGeoLam", "geo": "-schedGeo"}[SCHED_MODE]   # 第 58 项:调度读法
     if SR_WEIGHT != "p":
         name_tag += "-srwUnif"                # 第 73 项:SR 对 S 等权
+    if REG_MODE != "shift":
+        name_tag += {"scale": "-regScale", "rel": "-regRel"}[REG_MODE]   # 第 79 项:正则读法
     if TRACE:
         name_tag += "-trace"                  # 第 63 项:逐轮换入追踪(只读诊断)
     if S0_MODE == "grow":
@@ -433,8 +443,9 @@ def run_training():
     print(f"[配置] S0:      " + ("活性窗口 top-NS(默认)" if S0_MODE == "window"
                                  else f"逐层外扩小系统(s0=grow),每深度保底 m={S0_M}"))
     import sr_jvp as _sr
-    reg_str = ("S + λ·I(diag_shift=λ)" if _sr.REG_MODE == "shift"
-               else f"S + λ·diag(S) + {_sr.DIAG_SHIFT_FIXED}·I(diag_scale=λ)")
+    reg_str = {"shift": "S + λ·I(diag_shift=λ)",
+               "scale": f"S + λ·diag(S) + {_sr.DIAG_SHIFT_FIXED}·I(diag_scale=λ)",
+               "rel": "S + λ·diag(S)(纯相对正则,引文 [10] 原式,第 79 项)"}[_sr.REG_MODE]
     print(f"[配置] SR:      正则 {reg_str};CG {'热启动' if _sr.CG_WARM_START else '冷启动 x0=0'};"
           f"λ 缩放 LAM_SCALE = {_sr.LAM_SCALE:g}{'(论文调度)' if _sr.LAM_SCALE == 1.0 else '(诊断,偏离论文)'};"
           f"力向量 E_loc = {_sr.ELOC_MODE}{'(含 leak,论文写法)' if _sr.ELOC_MODE == 'full' else '(只用 S 内,E_S 严格梯度,诊断)'};"
@@ -549,6 +560,7 @@ def run_training():
             init_cfg=_vc.init_cfg_to_str(),             # 第 56 项:初始化 / 归一化读法(JSON)
             sched_mode=SCHED_MODE,                      # 第 58 项:调度读法
             sr_weight=SR_WEIGHT,                        # 第 73 项:SR 求和权重
+            reg_mode=REG_MODE,                          # 第 79 项:正则读法
             s0_mode=S0_MODE, s0_m=S0_M)                 # 第 76 项:初始子空间构造(window 时 s0_m = -1)
 
     # ---- 0.3 正式训练的初始子空间 ----

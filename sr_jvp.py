@@ -42,6 +42,15 @@ sr_jvp.py —— 复数随机重构(SR)参数更新(NetKet QGTJacobianDense 路�
     3. 正则化:NetKet 的一般形式 (S + ε₁·diag(S) + ε₂·I) x = f,由 REG_MODE 选读法:
        "shift"(默认;第 0–44 项及第 46 项起):ε₁ = 0,ε₂ = λ(t) ⇔ SR(diag_shift=λ)
        "scale"(第 45 项试过,1024 中位差 1.7 倍,不用):ε₁ = λ(t),ε₂ = 0.01 常数 ⇔ SR(diag_scale=λ),diag_shift 留默认
+       "rel"  (第 79 项):ε₁ = λ(t),ε₂ = 0 ⇔ 引文 [10](Carleo & Troyer 2017)原式 S_kk′ + λ δ_kk′ S_kk。
+              解法与 "scale" 相同(NetKet diag_scale 的 Jacobi 缩放,D_k = √S_kk),只是没有 ε₂ 底。
+              为什么不直接 CG 解 (S + λ·diag S) x = f:S_kk 跨 12 个数量级,直接 CG 在 1024 第 150 轮快照上
+              一次要 825 s(缩放后约 1 s);两者在 S 能看到的函数空间里只差 2.3%(离线比较,第 79 项笔记)。
+              "死方向"必须排除:S_kk ≤ REL_DEAD_TOL × max S_kk 的参数不缩放、不更新(x_k = 0)。
+              它们是严格的零方向被舍入污染:注意力 key 的偏置(softmax 对同一 query 的打分整体平移不变,
+              导数严格为 0,数值上 S_kk/max ≈ 1e-35)和从未点亮的嵌入行(S_kk = 0)。
+              正常参数的 S_kk/max ≥ 1e-12,中间空出 22 个数量级;不排除时 1/√S_kk 会把它们放大到 ‖x‖ ~ 1e15。
+              "shift" 下这些方向的 x_k 也是 0(f_k = 0、冷启动),两种正则在这里一致。
        λ 线性调度 0.1 → 5×10⁻⁵(论文 Fig.2 设置;论文只写 "diagonal shift",读法见交接文档 43- 第 7 节)。
        "scale" 照 NetKet qgt_jacobian_common.rescale 实现:D_k = √(S_kk + ε₂/ε₁),
        雅可比列除以 D,CG 解 (ÔᵀÔ + ε₁ I) x̂ = D⁻¹f,再取 x = D⁻¹x̂;
@@ -64,8 +73,13 @@ from hyperpara import train as train_cfg   # 学习率/对角位移调度参数
 # CG 初值:False = 每步冷启动 x0 = 0(NetKet 默认的实际行为,第 44 项起);True = 用上一轮的解热启动(第 0–43 项)
 CG_WARM_START = False
 
-# 正则读法(见模块说明第 3 条):"shift" = SR(diag_shift=λ);"scale" = SR(diag_scale=λ) 且 diag_shift 留 NetKet 默认值
+# 正则读法(见模块说明第 3 条):"shift" = SR(diag_shift=λ);"scale" = SR(diag_scale=λ) 且 diag_shift 留 NetKet 默认值;
+# "rel" = 纯相对正则 S + λ·diag(S)(引文 [10] 原式,第 79 项)。由 main_training.py 的命令行覆盖 reg=... 设置。
+# 物理作用("rel"):每个参数按它自己的刚度 S_kk 阻尼,有效步长 ∝ 1/(1+λ) 与参数尺度无关;
+# 第 49、50 项中被各向同性 λ·I 压住的软方向(注意力,S_kk 比输入侧小 1e3–1e4 倍)不再被压住。
 REG_MODE = "shift"
+_REG_MODES = ("shift", "scale", "rel")
+REL_DEAD_TOL = 1e-24                       # "rel" 的死方向判据:S_kk ≤ 1e-24 × max S_kk(见模块说明第 3 条)
 DIAG_SHIFT_FIXED = 0.01                    # "scale" 时的常数 ε₂(NetKet SR 的 diag_shift 默认值)
 # λ 整体缩放(第 51 项因果检验):λ(t) = LAM_SCALE × 论文调度。默认 1.0 = 论文调度,行为不变。
 # 由 main_training.py 的命令行第 7 个参数设置;只作诊断用(偏离论文)。
@@ -353,9 +367,26 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
             f_solve = f / D                        # D⁻¹ f
             x0 = x0 * D                            # NetKet:x0 也换到缩放坐标(冷启动时仍为 0)
             shift = eps1
-        else:
+        elif REG_MODE == "rel":
+            # 纯相对正则(第 79 项,引文 [10]):解 (S + λ·diag S) x = f。
+            # 做法同 "scale" 的 Jacobi 缩放,但 D_k = √S_kk(没有 ε₂ 底):
+            # 列归一化后解 (ÔᵀÔ + λI) x̂ = D⁻¹f,x = D⁻¹x̂ ⇔ (S + λ·S_kk δ) x = f。
+            # 数值作用:每个参数按自己的刚度阻尼,有效步长 ∝ 1/(1+λ),与参数尺度无关。
+            Skk = np.sum(O_flat ** 2, axis=0)                  # (P,) S 的对角元
+            dead = Skk <= REL_DEAD_TOL * Skk.max()             # 死方向:key 偏置(softmax 平移不变)、未点亮的嵌入行
+            D = np.where(dead, 1.0, np.sqrt(np.where(dead, 1.0, Skk)))
+            O_solve = O_flat / D[None, :]
+            O_solve[:, dead] = 0.0                             # 死方向的列与力置零 ⇒ 冷启动 CG 给出 x_k = 0
+            f_solve = f / D
+            f_solve[dead] = 0.0
+            x0 = x0 * D
+            shift = lam
+            n_dead = int(dead.sum())
+        elif REG_MODE == "shift":
             D = None
             O_solve, f_solve, shift = O_flat, f, lam
+        else:
+            raise ValueError(f"未知的 REG_MODE {REG_MODE!r},可选 {_REG_MODES}")
         x_hat, cg_info = ops.cg_solve(
             jnp.asarray(O_solve), jnp.asarray(f_solve), shift, x0
         )
@@ -366,7 +397,7 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
 
     # ---- 7. 监控:只打印,不拦截(NetKet 无守卫)----
     delta_ratio = float(np.linalg.norm(delta) / max(np.linalg.norm(vec), 1e-30))
-    # CG 实际所解方程的相对残差("scale" 时为缩放后的方程;CG 的 tol 就作用在它上面)
+    # CG 实际所解方程的相对残差("scale" 时为缩放后的方程;CG 的 tol 就作用在它上面;"rel" 时 shift 为 (P,) 向量,逐元乘)
     r = O_solve @ x_hat
     resid = float(np.linalg.norm(O_solve.T @ r + shift * x_hat - f_solve)
                   / max(np.linalg.norm(f_solve), 1e-30))
@@ -388,7 +419,8 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
           f"spread(S)={spread_S:.1f} max|E_loc|={max_eloc:.1f} "
           f"‖δ‖/‖θ‖={delta_ratio:.2e} resid={resid:.1e}{flag}"
           f"√Var={var_eloc**0.5:.1e} massS={mass_S:.3f} cg={cg_info}{flag}"
-          + (f" E_w={E_w:.10f}" if SR_WEIGHT != "p" else ""))   # 等权时另记等权平均能量;默认输出不变
+          + (f" E_w={E_w:.10f}" if SR_WEIGHT != "p" else "")    # 等权时另记等权平均能量;默认输出不变
+          + (f" 死方向={n_dead}" if REG_MODE == "rel" else ""))   # 第 79 项:被排除的零方向个数
 
     # ---- 8. 参数更新:θ ← θ − η·x(NetKet 原样,无任何拦截)----
     model_new = nnx.merge(ops.graphdef, ops.unravel(vec - lr * delta))
