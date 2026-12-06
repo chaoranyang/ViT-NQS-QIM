@@ -233,3 +233,5 @@ uniform_rel0.py
 .gitignore
 .gitignore
 uniform_step.py
+# ---- 本项目:全景文件夹(卡片、历史扫描、规格对照、项目全景、状态卡;第 78 项起,只存在本机)----
+holistic/
