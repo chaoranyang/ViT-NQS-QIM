@@ -85,6 +85,15 @@ DIAG_SHIFT_FIXED = 0.01                    # "scale" 时的常数 ε₂(NetKet S
 # 由 main_training.py 的命令行第 7 个参数设置;只作诊断用(偏离论文)。
 # 物理作用:SR 在 QGT 本征值 σ² 的方向上有效步长 ∝ σ²/(σ² + λ),λ 缩小 → σ² < λ 的"迟钝"方向不再被压住。
 LAM_SCALE = 1.0
+# 力向量系数(第 82 项):f = FORCE_COEF · Σ p Re[(O − ⟨O⟩)*(E_loc − E)]。
+#   2.0(默认,第 14 项起):与 NetKet ≥ 3.12.0 一致(PR #1785,2024-05-13 起实、复参数的梯度都乘 2);
+#   1.0:NetKet ≤ 3.11.x 对复参数的写法(force_to_grad 对复参数是恒等映射,不乘 2),
+#        也就是论文 Eq. S5、S7 字面上的 f = ⟨O*(E_loc − E)⟩。
+# 数值作用:本网络全部参数都是复数(按实部、虚部成对存储),所以 1.0 严格等价于 lr 整体减半、λ 不变
+#   (CG 是线性求解且 tol 为相对容差,解 x 精确地乘 0.5)。NetKet 3.12 changelog 原话:
+#   "The learning rate needs to be halved to reproduce simulations made with previous versions of NetKet"。
+# 由 main_training.py 的命令行覆盖 force=1|2 设置;默认 2.0 时 2.0 * x 与之前逐位相同。
+FORCE_COEF = 2.0
 # 调度读法(第 58 项):论文写 "linearly decreasing learning rate from 10⁻¹ to 10⁻³" 与
 # "A linearly decreasing diagonal shift is applied for regularization [10], starting at 10⁻¹ and reducing to 5 × 10⁻⁵"。
 #   "linear"  (默认,第 0–57 项):lr、λ 都按轮数线性插值;
@@ -344,7 +353,7 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
         else:
             z = E_loc - E
         y = np.concatenate([np.sqrt(w) * np.real(z), np.sqrt(w) * np.imag(z)])
-        f = 2.0*(O_flat.T @ y)                          # (P,)
+        f = FORCE_COEF * (O_flat.T @ y)           # (P,);系数见模块常量 FORCE_COEF(默认 2.0,第 82 项可改 1.0)
         f_norm = float(np.linalg.norm(f))         # 力向量范数:健康收敛时持续下降
 
     # ---- 5. 学习率与对角位移调度(论文:10⁻¹ → 10⁻³ 与 10⁻¹ → 5×10⁻⁵;插值方式见 SCHED_MODE,默认线性)----

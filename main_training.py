@@ -80,6 +80,9 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
                                          img_mirror 最后一块 [b, v, imp, d];tree42 为 [42] Fig. 3 的 [d19..d1, imp, b, v];
                                          默认 site = [imp, b, v, d]。位串与图片不变,只改费米符号。
                                          文件名加 "-jwImg" / "-jwImgM" / "-jwT42",npz 记 jw_order。
+    python main_training.py 0 1000 1024 0 force=1
+                                         力向量系数(第 82 项):force=1 为 NetKet ≤ 3.11 对复参数的写法(= 论文 Eq. S5 字面,
+                                         等价于 lr 整体减半);默认 force=2 与 NetKet ≥ 3.12 一致。文件名加 "-f1",npz 记 force_coef。
                                          形如 key=value 的参数(可写在任意位置,不占位置参数的序号):
                                          初始化 / 归一化读法覆盖(第 56 项读法扫描,交接文档 53- 第 7.8 节),
                                          键为 embed / ff(normal0.01 | lecun)、pos(位置编码标准差)、ln(complex | flax),
@@ -149,6 +152,11 @@ _sr_mod.SR_WEIGHT = SR_WEIGHT
 REG_MODE = _INIT_OVER.pop("reg", "shift")
 assert REG_MODE in _sr_mod._REG_MODES, f"reg 只能是 {_sr_mod._REG_MODES},收到 {REG_MODE!r}"
 _sr_mod.REG_MODE = REG_MODE
+# 力向量系数覆盖(第 82 项):force=2(默认,NetKet ≥ 3.12)/ 1(NetKet ≤ 3.11 对复参数不乘 2,论文 Eq. S5 字面)。
+# 不给时 FORCE_COEF = 2.0,与之前逐位相同。
+FORCE_COEF = float(_INIT_OVER.pop("force", "2"))
+assert FORCE_COEF in (1.0, 2.0), f"force 只能是 1 或 2,收到 {FORCE_COEF!r}"
+_sr_mod.FORCE_COEF = FORCE_COEF
 # 逐轮换入追踪(第 63 项,只读诊断):trace=1 时每轮多打印一行 [换入],列出新进入 S 的构型(p 名次、激发深度、|E_loc|、
 # 主邻居是否在 S 内)与 |E_loc| 最大的构型。只在 SR 更新之后另算一遍局部能量,不改变任何训练数值。
 TRACE = _INIT_OVER.pop("trace", "0") not in ("0", "")
@@ -445,6 +453,8 @@ def run_training():
         name_tag += "-S0grow" + ("" if S0_M == default_grow_m(NS) else f"m{S0_M}")   # 第 76 项:外扩 S0
     if JW_ORDER != "site":
         name_tag += {"img": "-jwImg", "img_mirror": "-jwImgM", "tree42": "-jwT42"}[JW_ORDER]   # 第 80 项:JW 序
+    if FORCE_COEF != 2.0:
+        name_tag += "-f1"                     # 第 82 项:力向量系数 1(NetKet ≤ 3.11 写法)
     diag =SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag)
     # ---- 本次运行生效的全部配置(写进 log 开头,便于事后核对,不必再靠 commit 号去查 hyperpara.py)----
     print(f"[配置] physics: No={physics.No}, Nb={physics.Nb}, t={physics.t}, U={physics.U}, "
@@ -470,6 +480,9 @@ def run_training():
           f"λ 缩放 LAM_SCALE = {_sr.LAM_SCALE:g}{'(论文调度)' if _sr.LAM_SCALE == 1.0 else '(诊断,偏离论文)'};"
           f"力向量 E_loc = {_sr.ELOC_MODE}{'(含 leak,论文写法)' if _sr.ELOC_MODE == 'full' else '(只用 S 内,E_S 严格梯度,诊断)'};"
           f"求和权重 {_sr.SR_WEIGHT}{'(P_θ 加权,论文 Eq. S6–S7)' if _sr.SR_WEIGHT == 'p' else '(S 上等权,读法检验,偏离论文文字)'}")
+    print(f"[配置] 力向量:  系数 FORCE_COEF = {_sr.FORCE_COEF:g}"
+          + ("(默认,NetKet ≥ 3.12 写法)" if _sr.FORCE_COEF == 2.0
+             else "(第 82 项,NetKet ≤ 3.11 对复参数的写法 = 论文 Eq. S5 字面,等价于 lr 整体减半)"))
     print(f"[配置] 调度:    {_sr.SCHED_MODE}" + {"linear": "(lr、λ 都线性插值,默认)",
           "geo_lam": "(λ 几何插值、lr 线性,第 58 项读法)", "geo": "(lr、λ 都几何插值,第 58 项读法)"}[_sr.SCHED_MODE]
           + "".join(f";第 {t} 轮 lr={_sr.schedule(t)[0]:.2e} λ={_sr.schedule(t)[1]:.2e}" for t in (0, 300, 700, train.max_iter - 1)))
@@ -504,6 +517,9 @@ def run_training():
         # 第 80 项:续训必须与来源同一 JW 序(第 80 项之前的 npz 没有该字段,即 site 序)
         src_jw = str(src["jw_order"]) if "jw_order" in src.files else "site"
         assert src_jw == JW_ORDER, f"来源 JW 序 {src_jw} 与本次 {JW_ORDER} 不一致(续训时要给出同样的 jw=)"
+        # 第 82 项:续训必须与来源同一力向量系数(第 82 项之前的 npz 没有该字段,即 2.0)
+        src_fc = float(src["force_coef"]) if "force_coef" in src.files else 2.0
+        assert src_fc == FORCE_COEF, f"来源力向量系数 {src_fc:g} 与本次 {FORCE_COEF:g} 不一致(续训时要给出同样的 force=)"
         k_hit = np.where(src["snap_iter"] == FREEZE_IT)[0]
         assert k_hit.size == 1, f"来源快照轮为 {src['snap_iter'].tolist()},没有第 {FREEZE_IT} 轮"
         k = int(k_hit[0])
@@ -585,6 +601,7 @@ def run_training():
             sr_weight=SR_WEIGHT,                        # 第 73 项:SR 求和权重
             reg_mode=REG_MODE,                          # 第 79 项:正则读法
             jw_order=JW_ORDER,                          # 第 80 项:JW 线性序(site = 第 80 项之前的全部 run)
+            force_coef=FORCE_COEF,                      # 第 82 项:力向量系数(2.0 = 第 82 项之前的全部 run)
             s0_mode=S0_MODE, s0_m=S0_M)                 # 第 76 项:初始子空间构造(window 时 s0_m = -1)
 
     # ---- 0.3 正式训练的初始子空间 ----
