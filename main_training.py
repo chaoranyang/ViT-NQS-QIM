@@ -75,6 +75,11 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
     python main_training.py 0 1000 1024 0 s0=grow [s0_m=8]
                                          初始子空间(第 76 项):逐层外扩小系统(config.ini_config_grow),每个激发深度
                                          保底 s0_m 个(默认 NS // 128);默认 s0=window 为活性窗口 top-NS。文件名加 "-S0grow"。
+    python main_training.py 0 1000 1024 0 jw=img
+                                         JW 线性序(第 80 项):jw=img 块内 [imp, d, b, v](图片按行 reshape);
+                                         img_mirror 最后一块 [b, v, imp, d];tree42 为 [42] Fig. 3 的 [d19..d1, imp, b, v];
+                                         默认 site = [imp, b, v, d]。位串与图片不变,只改费米符号。
+                                         文件名加 "-jwImg" / "-jwImgM" / "-jwT42",npz 记 jw_order。
                                          形如 key=value 的参数(可写在任意位置,不占位置参数的序号):
                                          初始化 / 归一化读法覆盖(第 56 项读法扫描,交接文档 53- 第 7.8 节),
                                          键为 embed / ff(normal0.01 | lecun)、pos(位置编码标准差)、ln(complex | flax),
@@ -83,6 +88,11 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
 """
 
 import sys
+import os
+# JW 线性序开关(第 80 项):jw=site(默认)/ img / img_mirror / tree42。
+# ham_NO 在 import 时按环境变量 JW_ORDER 建 JW 掩码表,所以必须在 import config / ham_NO 之前写入。
+# 不给 jw= 时显式写 "site",避免终端里残留的环境变量悄悄改变训练。
+os.environ["JW_ORDER"] = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("jw=")), "site")
 import numpy as np
 import jax
 # x64 与 sr_jvp.py 一致,且在创建任何 jax 数组之前开启
@@ -147,6 +157,11 @@ TRACE = _INIT_OVER.pop("trace", "0") not in ("0", "")
 S0_MODE = _INIT_OVER.pop("s0", "window")
 assert S0_MODE in ("window", "grow"), f"s0 只能是 window / grow,收到 {S0_MODE!r}"
 _S0_M_ARG = _INIT_OVER.pop("s0_m", None)
+# JW 线性序(第 80 项):已在文件开头写进环境变量、由 ham_NO 在 import 时生效,这里只取出并核对。
+_jw_arg = _INIT_OVER.pop("jw", "site")
+import ham_NO as _ham_NO
+JW_ORDER = _ham_NO.JW_ORDER
+assert JW_ORDER == _jw_arg, f"ham_NO 的 JW 序 {JW_ORDER} 与命令行 jw={_jw_arg} 不一致"
 INIT_CFG = _vc.set_init_cfg(**_INIT_OVER)
 
 # 网络初始化种子:可从命令行传入,不传则为 0(VS Code 点运行即种子 0)
@@ -428,6 +443,8 @@ def run_training():
         name_tag += "-trace"                  # 第 63 项:逐轮换入追踪(只读诊断)
     if S0_MODE == "grow":
         name_tag += "-S0grow" + ("" if S0_M == default_grow_m(NS) else f"m{S0_M}")   # 第 76 项:外扩 S0
+    if JW_ORDER != "site":
+        name_tag += {"img": "-jwImg", "img_mirror": "-jwImgM", "tree42": "-jwT42"}[JW_ORDER]   # 第 80 项:JW 序
     diag =SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag)
     # ---- 本次运行生效的全部配置(写进 log 开头,便于事后核对,不必再靠 commit 号去查 hyperpara.py)----
     print(f"[配置] physics: No={physics.No}, Nb={physics.Nb}, t={physics.t}, U={physics.U}, "
@@ -442,6 +459,9 @@ def run_training():
     print(f"[配置] 运行:    SEED={SEED}, N_ITER={N_ITER};{pre_str};窗口 K_WINDOW={K_WINDOW}")
     print(f"[配置] S0:      " + ("活性窗口 top-NS(默认)" if S0_MODE == "window"
                                  else f"逐层外扩小系统(s0=grow),每深度保底 m={S0_M}"))
+    import ham_NO as _ham
+    print(f"[配置] JW 序:   {_ham.JW_ORDER}" + ("(默认,块内 [imp, b, v, d] = 位串存储顺序)" if _ham.JW_ORDER == "site"
+          else f"(第 80 项,块内 site_no 顺序 {_ham.jw_block_orders()[0][:3]}…;位串与图片不变,只改费米符号)"))
     import sr_jvp as _sr
     reg_str = {"shift": "S + λ·I(diag_shift=λ)",
                "scale": f"S + λ·diag(S) + {_sr.DIAG_SHIFT_FIXED}·I(diag_scale=λ)",
@@ -481,6 +501,9 @@ def run_training():
         assert int(src["NS"]) == NS, f"来源 NS={int(src['NS'])} 与命令行 NS={NS} 不一致"
         src_cfg = _vc.init_cfg_from_npz(src)
         assert src_cfg == INIT_CFG, f"来源初始化读法 {src_cfg} 与本次 {INIT_CFG} 不一致(续训时要给出同样的 key=value)"
+        # 第 80 项:续训必须与来源同一 JW 序(第 80 项之前的 npz 没有该字段,即 site 序)
+        src_jw = str(src["jw_order"]) if "jw_order" in src.files else "site"
+        assert src_jw == JW_ORDER, f"来源 JW 序 {src_jw} 与本次 {JW_ORDER} 不一致(续训时要给出同样的 jw=)"
         k_hit = np.where(src["snap_iter"] == FREEZE_IT)[0]
         assert k_hit.size == 1, f"来源快照轮为 {src['snap_iter'].tolist()},没有第 {FREEZE_IT} 轮"
         k = int(k_hit[0])
@@ -561,6 +584,7 @@ def run_training():
             sched_mode=SCHED_MODE,                      # 第 58 项:调度读法
             sr_weight=SR_WEIGHT,                        # 第 73 项:SR 求和权重
             reg_mode=REG_MODE,                          # 第 79 项:正则读法
+            jw_order=JW_ORDER,                          # 第 80 项:JW 线性序(site = 第 80 项之前的全部 run)
             s0_mode=S0_MODE, s0_m=S0_M)                 # 第 76 项:初始子空间构造(window 时 s0_m = -1)
 
     # ---- 0.3 正式训练的初始子空间 ----

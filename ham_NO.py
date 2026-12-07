@@ -29,6 +29,7 @@ NO 几何(块内排序,半满时 Nv = Nd = NL-1):
     谱不随基变换变化;若不一致,说明规则生成 / 对角项 / JW 排序有 bug。
 """
 
+import os
 import random
 from hyperpara import physics, L
 from NO_hf import no_geometry
@@ -57,6 +58,71 @@ assert H_NO.shape == (Nb + 1, Nb + 1)
 
 
 # ====================================================================
+# JW 线性序(第 80 项)
+# ====================================================================
+# 三种"顺序"要分开(第 80 项笔记):
+#   ① 位串存储顺序:index() 给出的位号,块内按 site_no = [imp, b, v1..v19, d1..d19] —— 本开关不动它;
+#   ② JW 顺序:定义基矢 |s> = Π c†|0> 时算符的排列顺序,count_one 按它数"排在前面的占据轨道";
+#   ③ 图片布局:config.encode_NO 拼出的网络输入 —— 也不动。
+# 换 JW 序只改变 H 非对角元的符号(H' = D H D,D = diag(±1)),谱不变;
+# 基态振幅变成 c'(s) = ε(s) c(s),网络要学的符号图样随之改变。
+# 每个块内的 JW 顺序(用 site_no 列出;块与块之间的顺序不变,α = 0, 1, ... 依次排列):
+#   site       : [imp, b, v1..v19, d1..d19]   = 存储顺序,10 月以来的实现(默认)
+#   img        : [imp, d1..d19, b, v1..v19]   = 把占据串按行 reshape 成图片的顺序(第 80 项 K3,
+#                                               [42] 的 TTN 两个分支:杂质 + 导带链、reservoir + 价带链)
+#   img_mirror : 前面的块同 img,最后一个块 [b, v1..v19, imp, d1..d19](Fig. 1(a) 行号镜像的读法;
+#                与 img 只差精确的单格点规范 (−1)^(n_imp + N_d),作用在最后一个块)
+#   tree42     : [d19..d1, imp, b, v1..v19]   = [42] Fig. 3 的线性格点序(画图用)
+# 选择方式:环境变量 JW_ORDER(本模块 import 时读取并建掩码表)。main_training.py 的 jw= 开关
+# 在 import 本模块之前写入它;离线脚本(uniform_rel0.py、calib.py 等)可直接用环境变量。
+JW_ORDERS = ("site", "img", "img_mirror", "tree42")
+JW_ORDER = os.environ.get("JW_ORDER", "site") or "site"
+assert JW_ORDER in JW_ORDERS, f"JW_ORDER 只能是 {JW_ORDERS},收到 {JW_ORDER!r}"
+
+
+def jw_block_orders(name=None):
+    """返回每个块(α = 0..2No−1)内按 JW 顺序排列的 site_no 列表。"""
+    name = JW_ORDER if name is None else name
+    imp, b = [0], [1]
+    v = list(range(2, NL + 1))            # v1..v19
+    d = list(range(NL + 1, Nb + 1))       # d1..d19
+    per = {"site": imp + b + v + d,
+           "img": imp + d + b + v,
+           "img_mirror": imp + d + b + v,
+           "tree42": d[::-1] + imp + b + v}[name]
+    orders = [list(per) for _ in range(2 * No)]
+    if name == "img_mirror":
+        orders[-1] = b + v + imp + d      # 只有最后一个自旋块镜像
+    for o in orders:
+        assert sorted(o) == list(range(Nb + 1)), "块内 JW 顺序必须是 site_no 的一个排列"
+    return orders
+
+
+def _build_mask_before(name):
+    """
+    _MASK_BEFORE[i] = 按 JW 顺序排在位 i 之前的全部位(含前面整块)组成的掩码。
+    count_one(state, i) = popcount(state & _MASK_BEFORE[i]) 就是 JW 串的长度奇偶来源。
+    site 序时恰好 _MASK_BEFORE[i] = (1 << i) − 1,与原实现逐位相同。
+    """
+    masks = [0] * L
+    for a, order in enumerate(jw_block_orders(name)):
+        base = a * (Nb + 1)
+        acc = (1 << base) - 1             # 前面所有块的全部位都排在本块之前
+        for site_no in order:
+            bit = base + site_no
+            masks[bit] = acc
+            acc |= 1 << bit
+    return masks
+
+
+_MASK_BEFORE = _build_mask_before(JW_ORDER)
+if JW_ORDER == "site":
+    assert all(m == (1 << i) - 1 for i, m in enumerate(_MASK_BEFORE)), "site 序掩码必须等于原实现"
+else:
+    print(f"[ham_NO] JW 线性序 = {JW_ORDER}(非默认),块内 site_no 顺序 = {jw_block_orders()}")
+
+
+# ====================================================================
 # 位索引与费米子符号
 # ====================================================================
 def index(m, sigma, site_no):
@@ -66,19 +132,19 @@ def index(m, sigma, site_no):
     全局布局(与 ham_chain 相同):按自旋轨道 α=(m,σ) 分块,
         idx = site_no + (2*m + sigma)*(Nb+1)
 
-    块内 site_no 按 NO 序(见文件头)。JW 符号由 count_one 按此线性序
-    自动计算,覆盖叉形支路之间的交换,无需额外处理。
+    块内 site_no 按 NO 序(见文件头)。JW 符号由 count_one 按 JW_ORDER 指定的线性序
+    计算(默认 site 序 = 本位号顺序),覆盖叉形支路之间的交换,无需额外处理。
     """
     return site_no + (2 * m + sigma) * (Nb + 1)
 
 
 def count_one(state, i):
     """
-    返回位索引 < i 的所有位中 '1' 的个数,用于 Jordan-Wigner 符号。
-    与 ham_chain 完全相同:对位排列无感知,只要求与 index() 同一套位定义。
+    返回按 JW 顺序排在位 i 之前的所有位中 '1' 的个数,用于 Jordan-Wigner 符号。
+    site 序(默认)时就是"位索引 < i 的 1 的个数",与 ham_chain 及原实现完全相同;
+    其他 JW 序只换掩码表,位串本身不动(见上方"JW 线性序"一节)。
     """
-    mask = (1 << i) - 1
-    return (state & mask).bit_count()
+    return (state & _MASK_BEFORE[i]).bit_count()
 
 
 # ====================================================================
