@@ -281,8 +281,10 @@ def ini_config(NS=None, k=None):
 # ====================================================================
 # 1c. 逐层外扩的小系统 → S0(ini_config_grow,开关 s0=grow,默认不用)
 # ====================================================================
-# 作者邮件(逐字):"the initial space is generated from a small system that expands outward
-# from the impurity in the NO basis."  ini_config 用的是固定 k = 4 的窗口;这里把"expands outward"
+# 作者邮件原文是中文(建议语气):"initial space 可以用 NO basis 下的一个从 imp 往外扩展的小系统生成"
+# (出处 最新进展汇报31-37.md:162;以前这里引作"逐字"的英文句子
+#  "the initial space is generated from a small system that expands outward from the impurity
+#  in the NO basis." 其实是译文)。ini_config 用的是固定 k = 4 的窗口;这里把"expands outward"
 # 读成逐层外扩:k = 1 → 2 → … → NV,每步只多放开一对格点 (v_k, d_k),每步只在一个小系统
 # (S ∪ N(S),约 13·NS 维)上精确对角化,所以深度 19 的构型也能被生成出来。
 # 与第 38 项"一跳完美截断迭代"的区别:那里从 k = 4 窗口出发、一次放开全部格点;这里格点一层层放开,
