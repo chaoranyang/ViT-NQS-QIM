@@ -124,6 +124,15 @@ LAM_T = None
 #                 b = 0.9 时第 72 轮落地板;b = 0.9627 ≈ (5e-4)^(1/200) 时第 200 轮落地板。
 # 只与 SCHED_MODE = "linear" 合用,且不能与 LAM_T 同时给(main_training.py 中断言)。由命令行覆盖 lamb=b 设置。
 LAM_B = None
+# 第 86 项【工程演示,拟合,非论文协议】:在 LAM_T 的直线上给"每步相对降幅"封顶 κ。
+#   递推写法 λ_{t+1} = max(λ_t − Δ, (1 − κ)·λ_t, λ_end),Δ = (λ₀ − λ_end)/LAM_T;
+#   闭式:λ_s = Δ/κ(直线的每步相对降幅 Δ/λ 恰好等于 κ 的那一点),t_s = (λ₀ − λ_s)/Δ;
+#         t ≤ t_s 时沿直线,t > t_s 时 λ = max(λ_s·(1 − κ)^{t − t_s}, λ_end)。
+#   物理作用:λ 跨过某方向的 σ² 时,该方向误差每步约衰减 lr·ε/2 ≈ 4%;λ 降得比这快,新解锁的方向来不及弛豫、
+#   误差积压成一次大步长(第 84 项第 200 轮悬崖的 T₂ 过冲)。封顶让 λ 在对数坐标下以不超过 κ 的速率连续下降。
+#   LAM_T = 200、κ = 0.05:第 0–180 轮与第 84 项逐轮相同,第 284 轮落到 5e-5 后保持(推导见 holistic/笔记/第86项.md)。
+#   LAM_CAP = None(默认):不封顶,数值与之前逐位相同。只与 LAM_T 合用(main_training.py 中断言)。由命令行 lamcap=κ 设置。
+LAM_CAP = None
 
 
 def schedule(it):
@@ -138,6 +147,14 @@ def schedule(it):
             # 第 84 项:λ 用自己的进度 t/T(optax 约定,第 T 轮恰好到终值),之后钉在终值;lr 不受影响
             prog_lam = min(it / LAM_T, 1.0)
             lam_lin = train_cfg.diag_shift_init + (train_cfg.diag_shift_final - train_cfg.diag_shift_init) * prog_lam
+            if LAM_CAP is not None:
+                # 第 86 项:直线的每步相对降幅超过 κ 之后改为每步 ×(1 − κ),直到终值(闭式见模块常量 LAM_CAP 的注释)
+                l0, l1 = train_cfg.diag_shift_init, train_cfg.diag_shift_final
+                dlam = (l0 - l1) / LAM_T                 # 直线每步降多少
+                lam_s = dlam / LAM_CAP                   # 直线的相对降幅 dlam/λ 恰为 κ 的那一点
+                t_s = (l0 - lam_s) / dlam                # 对应轮次(实数)
+                if it > t_s:
+                    lam_lin = max(lam_s * (1.0 - LAM_CAP) ** (it - t_s), l1)
         if LAM_B is not None:
             # 第 85 项:引文 [10] 原式 λ = max(λ₀·bᵗ, λ_min);lr 不受影响
             lam_lin = max(train_cfg.diag_shift_init * LAM_B ** it, train_cfg.diag_shift_final)

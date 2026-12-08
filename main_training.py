@@ -89,6 +89,10 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
     python main_training.py 0 1000 1024 0 lamb=0.9
                                          λ 按引文 [10] 原式(第 85 项):λ(t) = max(0.1·bᵗ, 5e-5),b = 0.9 时第 72 轮落地板;
                                          lr 仍 1000 轮线性;不能与 lamT 同给。文件名加 "-lamb0.9",npz 记 lam_b(默认 −1)。
+    python main_training.py 0 1000 1024 0 lamT=200 lamcap=0.05
+                                         【工程演示,拟合,非论文协议】(第 86 项):lamT 的直线上每步相对降幅封顶 κ = 5%,
+                                         第 0–180 轮同 lamT=200,之后每步 ×0.95,第 284 轮落到 5e-5 后保持;lr 不变。
+                                         只与 lamT 合用。文件名加 "-lamT200-cap0.05",npz 记 lam_cap(默认 −1)。
                                          形如 key=value 的参数(可写在任意位置,不占位置参数的序号):
                                          初始化 / 归一化读法覆盖(第 56 项读法扫描,交接文档 53- 第 7.8 节),
                                          键为 embed / ff(normal0.01 | lecun)、pos(位置编码标准差)、ln(complex | flax),
@@ -164,6 +168,13 @@ if LAM_B is not None:
     assert LAM_T is None, "lamb 与 lamT 不能同时给"
     assert 0.0 < LAM_B < 1.0, f"lamb 须在 (0, 1) 内,收到 {LAM_B}"
     _sr_mod.LAM_B = LAM_B
+# 第 86 项【工程演示,拟合】:lamcap=κ 给 lamT 的直线加"每步相对降幅 ≤ κ"的封顶;不给时 LAM_CAP = None,与之前逐位相同。
+_LAMCAP_ARG = _INIT_OVER.pop("lamcap", None)
+LAM_CAP = float(_LAMCAP_ARG) if _LAMCAP_ARG is not None else None
+if LAM_CAP is not None:
+    assert LAM_T is not None, "lamcap 只与 lamT 合用(封顶加在 lamT 的直线上)"
+    assert 0.0 < LAM_CAP < 1.0, f"lamcap 须在 (0, 1) 内,收到 {LAM_CAP}"
+    _sr_mod.LAM_CAP = LAM_CAP
 # SR 求和权重覆盖(第 73 项):sr_w=p(默认,论文 P_θ 加权)/ uniform(S 上等权,"S 当 MC 样本"的读法)。
 # 不给时 SR_WEIGHT = "p",与之前逐位相同。
 SR_WEIGHT = _INIT_OVER.pop("sr_w", "p")
@@ -467,6 +478,8 @@ def run_training():
         name_tag += {"geo_lam": "-schedGeoLam", "geo": "-schedGeo"}[SCHED_MODE]   # 第 58 项:调度读法
     if LAM_T is not None:
         name_tag += f"-lamT{LAM_T}"           # 第 84 项:λ 只在前 LAM_T 轮内降完
+    if LAM_CAP is not None:
+        name_tag += f"-cap{LAM_CAP:g}"        # 第 86 项(工程演示):每步相对降幅封顶 κ
     if LAM_B is not None:
         name_tag += f"-lamb{LAM_B:g}"         # 第 85 项:λ = max(λ₀·bᵗ, λ_min)(引文 [10] 原式)
     if SR_WEIGHT != "p":
@@ -513,11 +526,14 @@ def run_training():
           "geo_lam": "(λ 几何插值、lr 线性,第 58 项读法)", "geo": "(lr、λ 都几何插值,第 58 项读法)"}[_sr.SCHED_MODE]
           + (f";λ 只在前 {_sr.LAM_T} 轮线性降到终值、之后保持,lr 仍 {train.max_iter} 轮(第 84 项读法)"
              if _sr.LAM_T is not None else "")
+          + (f";每步相对降幅封顶 κ = {_sr.LAM_CAP:g}、落到终值后保持(第 86 项,工程演示 / 拟合,非论文协议)"
+             if _sr.LAM_CAP is not None else "")
           + (f";λ = max(λ₀·bᵗ, λ_min),b = {_sr.LAM_B:g}(引文 [10] 原式,第 85 项读法),lr 仍 {train.max_iter} 轮线性"
              if _sr.LAM_B is not None else "")
           + "".join(f";第 {t} 轮 lr={_sr.schedule(t)[0]:.2e} λ={_sr.schedule(t)[1]:.2e}"
                     for t in ((0, 25, 50, 75, 100, 150, 200, 300, train.max_iter - 1) if _sr.LAM_B is not None
                               else (0, 300, 700, train.max_iter - 1) if _sr.LAM_T is None
+                              else (0, 100, 150, 180, 190, 200, 220, 250, 270, 284, 300, 999) if _sr.LAM_CAP is not None
                               else (0, 100, _sr.LAM_T - 1, _sr.LAM_T, 300, 700, train.max_iter - 1))))
     if FREEZE_SRC is not None and RESUME_FREE:
         print(f"[配置] 续训:    来源 {FREEZE_SRC} 第 {FREEZE_IT} 轮快照(θ_{FREEZE_IT} 与 S_{FREEZE_IT + 1});"
@@ -633,6 +649,7 @@ def run_training():
             sched_mode=SCHED_MODE,                      # 第 58 项:调度读法
             lam_T=LAM_T if LAM_T is not None else -1,   # 第 84 项:λ 调度长度(−1 = 与 lr 同为 max_iter 轮)
             lam_b=LAM_B if LAM_B is not None else -1.0, # 第 85 项:[10] 式 λ = max(λ₀·bᵗ, λ_min) 的 b(−1 = 不用)
+            lam_cap=LAM_CAP if LAM_CAP is not None else -1.0,  # 第 86 项(工程演示):每步相对降幅封顶 κ(−1 = 不封顶)
             sr_weight=SR_WEIGHT,                        # 第 73 项:SR 求和权重
             reg_mode=REG_MODE,                          # 第 79 项:正则读法
             jw_order=JW_ORDER,                          # 第 80 项:JW 线性序(site = 第 80 项之前的全部 run)
