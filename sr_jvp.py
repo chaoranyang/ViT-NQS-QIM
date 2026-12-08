@@ -105,6 +105,25 @@ FORCE_COEF = 2.0
 # 由 main_training.py 的命令行覆盖 sched=... 设置;默认 "linear" 时数值与之前逐位相同。
 SCHED_MODE = "linear"
 _SCHED_MODES = ("linear", "geo_lam", "geo")
+# λ 调度长度读法(第 84 项):原文 lr 一句写明步数 "optimized over 1000 steps with a linearly decreasing learning rate
+# from 10⁻¹ to 10⁻³",λ 一句 "A linearly decreasing diagonal shift ... starting at 10⁻¹ and reducing to 5 × 10⁻⁵"
+# 只给形状和端点、没给步数。NetKet 里 lr(优化器)与 λ(SR 的 diag_shift)是两个独立的调度对象,
+# 各有自己的 transition_steps。
+#   LAM_T = None(默认,第 0–83 项):λ 与 lr 同在 max_iter 轮内线性走完,数值与之前逐位相同;
+#   LAM_T = T :λ 在前 T 轮线性降到终值,之后保持终值 5e-5;lr 不变。
+#               = optax.linear_schedule(0.1, 5e-5, transition_steps=T) 的行为(进度 t/T,t ≥ T 时取 end_value)。
+#               物理作用:前期 λ 仍大(力在刚方向上,大 λ 护住 S 外邻居振幅 / leak),约第 T 轮后
+#               尾部构型方向(σ² ~ 1e-4)不再被 λ 压住(离线一阶估计见 holistic/笔记/第84项.md)。
+# 只与 SCHED_MODE = "linear" 合用(main_training.py 中断言)。由命令行覆盖 lamT=T 设置。
+LAM_T = None
+# λ 按引文 [10] 原式的读法(第 85 项):Carleo & Troyer 附录 A 的 λ(p) = max(λ₀·bᵖ, λ_min)(典型 λ₀ = 100, b = 0.9,
+# λ_min = 1e-4)。论文给的两个数正好是 λ₀("starting at 10⁻¹")与 λ_min("reducing to 5 × 10⁻⁵"),没给 b。
+#   LAM_B = None(默认):不用此读法,数值与之前逐位相同;
+#   LAM_B = b   :λ(t) = max(λ₀·bᵗ, λ_min),λ₀ = diag_shift_init、λ_min = diag_shift_final;lr 不变(仍 max_iter 轮线性)。
+#                 物理作用:对数坐标下每步按固定比例 b 下降、到地板后保持,没有线性调度末端的悬崖(第 84 项的冲击来源)。
+#                 b = 0.9 时第 72 轮落地板;b = 0.9627 ≈ (5e-4)^(1/200) 时第 200 轮落地板。
+# 只与 SCHED_MODE = "linear" 合用,且不能与 LAM_T 同时给(main_training.py 中断言)。由命令行覆盖 lamb=b 设置。
+LAM_B = None
 
 
 def schedule(it):
@@ -115,6 +134,13 @@ def schedule(it):
     lr_geo = train_cfg.lr_init * (train_cfg.lr_final / train_cfg.lr_init) ** progress
     lam_geo = train_cfg.diag_shift_init * (train_cfg.diag_shift_final / train_cfg.diag_shift_init) ** progress
     if SCHED_MODE == "linear":
+        if LAM_T is not None:
+            # 第 84 项:λ 用自己的进度 t/T(optax 约定,第 T 轮恰好到终值),之后钉在终值;lr 不受影响
+            prog_lam = min(it / LAM_T, 1.0)
+            lam_lin = train_cfg.diag_shift_init + (train_cfg.diag_shift_final - train_cfg.diag_shift_init) * prog_lam
+        if LAM_B is not None:
+            # 第 85 项:引文 [10] 原式 λ = max(λ₀·bᵗ, λ_min);lr 不受影响
+            lam_lin = max(train_cfg.diag_shift_init * LAM_B ** it, train_cfg.diag_shift_final)
         return lr_lin, lam_lin
     if SCHED_MODE == "geo_lam":
         return lr_lin, lam_geo
