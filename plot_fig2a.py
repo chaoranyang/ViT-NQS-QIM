@@ -44,6 +44,9 @@ import matplotlib.pyplot as plt
 # 画图设置(按需修改)
 # ====================================================================
 FILES = []            # 指定要画的 npz 路径列表;空列表 = 自动选择(见 COMMIT / TAG)
+import sys
+if len(sys.argv) > 1:  # 第 88 项起:命令行给出的 npz 路径优先(runner 只画跑满的 run,排除发散后换 seed 留下的残缺文件)
+    FILES = sys.argv[1:]
 COMMIT = None         # 自动选择时只画这个 commit 的文件(如 "12f8121");None = 最近一次实验的 commit
 TAG = None            # 自动选择时只画这个后缀的文件(如 "-iPosSpin";"" = 无后缀);None = 跟随最近一次实验
 INSET_FILE = None     # 子图用哪个 npz;None = 自动(最大 N_s、seed 编号最小)

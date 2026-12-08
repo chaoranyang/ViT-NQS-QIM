@@ -133,6 +133,15 @@ LAM_B = None
 #   LAM_T = 200、κ = 0.05:第 0–180 轮与第 84 项逐轮相同,第 284 轮落到 5e-5 后保持(推导见 holistic/笔记/第86项.md)。
 #   LAM_CAP = None(默认):不封顶,数值与之前逐位相同。只与 LAM_T 合用(main_training.py 中断言)。由命令行 lamcap=κ 设置。
 LAM_CAP = None
+# 第 88 项【工程演示,非论文协议】:SR 改为 SPRING(Goldshlager–Abrahamsen–Lin 2024),λ、lr 仍按论文字面调度。
+#   (S + λI) x_t = f + λμ·x_{t−1},θ ← θ − lr·x_t;x_{t−1} 即 ops.last_delta(上一步的解,主循环开训前清零)。
+#   物理作用:σ² ≪ λ 的方向上 x_t ≈ f/λ + μ x_{t−1};力方向持续不变 ⇒ x → f/((1−μ)λ),即 λ_eff = (1−μ)λ;
+#   力逐步变号 ⇒ λ_eff → (1+μ)λ;刚方向(σ² ≫ λ)x ≈ S⁻¹f 不受影响。当前 S 的零空间分量每步 ×μ 衰减。
+#   设想:前期力方向转得快 → 动量积累不起来 → 自动保持强阻尼(§1b 约束 1);后期力方向稳定 → 自动解锁(约束 2)。
+#   离线依据:holistic/笔记/SPRING离线.md;设计与预测:holistic/笔记/第88项.md。
+#   SPRING_MU = 0.0(默认):不进入新分支,数值与之前逐位相同。只与 REG_MODE = "shift"、CG 冷启动合用(main_training.py 中断言)。
+#   由命令行 mu=μ 设置。
+SPRING_MU = 0.0
 
 
 def schedule(it):
@@ -437,6 +446,10 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
         elif REG_MODE == "shift":
             D = None
             O_solve, f_solve, shift = O_flat, f, lam
+            if SPRING_MU > 0:
+                # 第 88 项 SPRING:右端加 λμ·x_{t−1}(见模块常量 SPRING_MU 的注释);左端矩阵与 CG 设置不变
+                spring_term = lam * SPRING_MU * ops.last_delta
+                f_solve = f + spring_term
         else:
             raise ValueError(f"未知的 REG_MODE {REG_MODE!r},可选 {_REG_MODES}")
         x_hat, cg_info = ops.cg_solve(
@@ -445,6 +458,12 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
         x_hat = np.asarray(x_hat)
         delta = x_hat / D if D is not None else x_hat     # 换回原参数坐标
         cg_info = int(np.asarray(cg_info)) if cg_info is not None else -1
+        if SPRING_MU > 0:
+            # 第 88 项监控(只打印,不改数值):mom = ‖λμ x_{t−1}‖/‖f‖(力方向持续时趋向 μ/(1−μ)),
+            # cos = 相邻两步解的夹角余弦(动量是否在积累)
+            spring_mom = float(np.linalg.norm(spring_term) / max(f_norm, 1e-30))
+            spring_cos = float(np.dot(delta, ops.last_delta)
+                               / max(np.linalg.norm(delta) * np.linalg.norm(ops.last_delta), 1e-300))
         ops.last_delta = delta.copy()
 
     # ---- 7. 监控:只打印,不拦截(NetKet 无守卫)----
@@ -472,7 +491,8 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
           f"‖δ‖/‖θ‖={delta_ratio:.2e} resid={resid:.1e}{flag}"
           f"√Var={var_eloc**0.5:.1e} massS={mass_S:.3f} cg={cg_info}{flag}"
           + (f" E_w={E_w:.10f}" if SR_WEIGHT != "p" else "")    # 等权时另记等权平均能量;默认输出不变
-          + (f" 死方向={n_dead}" if REG_MODE == "rel" else ""))   # 第 79 项:被排除的零方向个数
+          + (f" 死方向={n_dead}" if REG_MODE == "rel" else "")    # 第 79 项:被排除的零方向个数
+          + (f" mom={spring_mom:.2e} cos={spring_cos:+.3f}" if SPRING_MU > 0 else ""))   # 第 88 项:SPRING 动量监控
 
     # ---- 8. 参数更新:θ ← θ − η·x(NetKet 原样,无任何拦截)----
     model_new = nnx.merge(ops.graphdef, ops.unravel(vec - lr * delta))
