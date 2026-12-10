@@ -80,6 +80,11 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
                                          img_mirror 最后一块 [b, v, imp, d];tree42 为 [42] Fig. 3 的 [d19..d1, imp, b, v];
                                          默认 site = [imp, b, v, d]。位串与图片不变,只改费米符号。
                                          文件名加 "-jwImg" / "-jwImgM" / "-jwT42",npz 记 jw_order。
+    python main_training.py 0 1000 1024 0 gauge=G2
+                                         NO 轨道规范(第 90 项):h_NO → D h_NO D(c_k → σ_k c_k,↑↓ 共用),谱与 |c|² 不变,
+                                         只改基态振幅的符号图样。G1 = 两条链 σ_j = (−1)^{j+1}(链键全负);G2 = v 链 (−1)^j、
+                                         d 链 (−1)^{j+1}(再翻 v1,离线对尾部最优);默认 G0 = 现行。文件名加 "-gG1" / "-gG2",
+                                         npz 记 no_gauge。
     python main_training.py 0 1000 1024 0 force=1
                                          力向量系数(第 82 项):force=1 为 NetKet ≤ 3.11 对复参数的写法(= 论文 Eq. S5 字面,
                                          等价于 lr 整体减半);默认 force=2 与 NetKet ≥ 3.12 一致。文件名加 "-f1",npz 记 force_coef。
@@ -110,6 +115,9 @@ import os
 # ham_NO 在 import 时按环境变量 JW_ORDER 建 JW 掩码表,所以必须在 import config / ham_NO 之前写入。
 # 不给 jw= 时显式写 "site",避免终端里残留的环境变量悄悄改变训练。
 os.environ["JW_ORDER"] = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("jw=")), "site")
+# NO 轨道规范开关(第 90 项):gauge=G0(默认,现行)/ G1 / G2。同 jw=,ham_NO 在 import 时按环境变量
+# NO_GAUGE 把 h_NO 换成 D h_NO D,所以必须在 import 之前写入;不给时显式写 G0,避免残留的环境变量生效。
+os.environ["NO_GAUGE"] = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("gauge=")), "G0")
 import numpy as np
 import jax
 # x64 与 sr_jvp.py 一致,且在创建任何 jax 数组之前开启
@@ -216,6 +224,10 @@ _jw_arg = _INIT_OVER.pop("jw", "site")
 import ham_NO as _ham_NO
 JW_ORDER = _ham_NO.JW_ORDER
 assert JW_ORDER == _jw_arg, f"ham_NO 的 JW 序 {JW_ORDER} 与命令行 jw={_jw_arg} 不一致"
+# NO 轨道规范(第 90 项):同上,已在文件开头写进环境变量,这里取出并核对(必须在 set_init_cfg 之前 pop 掉)。
+_gauge_arg = _INIT_OVER.pop("gauge", "G0")
+NO_GAUGE = _ham_NO.GAUGE
+assert NO_GAUGE == _gauge_arg, f"ham_NO 的轨道规范 {NO_GAUGE} 与命令行 gauge={_gauge_arg} 不一致"
 INIT_CFG = _vc.set_init_cfg(**_INIT_OVER)
 
 # 网络初始化种子:可从命令行传入,不传则为 0(VS Code 点运行即种子 0)
@@ -505,6 +517,8 @@ def run_training():
         name_tag += "-S0grow" + ("" if S0_M == default_grow_m(NS) else f"m{S0_M}")   # 第 76 项:外扩 S0
     if JW_ORDER != "site":
         name_tag += {"img": "-jwImg", "img_mirror": "-jwImgM", "tree42": "-jwT42"}[JW_ORDER]   # 第 80 项:JW 序
+    if NO_GAUGE != "G0":
+        name_tag += f"-g{NO_GAUGE}"           # 第 90 项:NO 轨道规范
     if FORCE_COEF != 2.0:
         name_tag += "-f1"                     # 第 82 项:力向量系数 1(NetKet ≤ 3.11 写法)
     if SPRING_MU != 0.0:
@@ -526,6 +540,8 @@ def run_training():
     import ham_NO as _ham
     print(f"[配置] JW 序:   {_ham.JW_ORDER}" + ("(默认,块内 [imp, b, v, d] = 位串存储顺序)" if _ham.JW_ORDER == "site"
           else f"(第 80 项,块内 site_no 顺序 {_ham.jw_block_orders()[0][:3]}…;位串与图片不变,只改费米符号)"))
+    print(f"[配置] 轨道规范: {_ham.GAUGE}" + ("(默认,NO_naive 的 eigh + Lanczos 约定,链键全为 +β)" if _ham.GAUGE == "G0"
+          else f"(第 90 项,h_NO → D h_NO D,翻转的 site_no = {[k for k, s in enumerate(_ham.gauge_signs()) if s < 0]})"))
     import sr_jvp as _sr
     reg_str = {"shift": "S + λ·I(diag_shift=λ)",
                "scale": f"S + λ·diag(S) + {_sr.DIAG_SHIFT_FIXED}·I(diag_scale=λ)",
@@ -584,6 +600,9 @@ def run_training():
         # 第 80 项:续训必须与来源同一 JW 序(第 80 项之前的 npz 没有该字段,即 site 序)
         src_jw = str(src["jw_order"]) if "jw_order" in src.files else "site"
         assert src_jw == JW_ORDER, f"来源 JW 序 {src_jw} 与本次 {JW_ORDER} 不一致(续训时要给出同样的 jw=)"
+        # 第 90 项:续训必须与来源同一轨道规范(第 90 项之前的 npz 没有该字段,即 G0)
+        src_g = str(src["no_gauge"]) if "no_gauge" in src.files else "G0"
+        assert src_g == NO_GAUGE, f"来源轨道规范 {src_g} 与本次 {NO_GAUGE} 不一致(续训时要给出同样的 gauge=)"
         # 第 82 项:续训必须与来源同一力向量系数(第 82 项之前的 npz 没有该字段,即 2.0)
         src_fc = float(src["force_coef"]) if "force_coef" in src.files else 2.0
         assert src_fc == FORCE_COEF, f"来源力向量系数 {src_fc:g} 与本次 {FORCE_COEF:g} 不一致(续训时要给出同样的 force=)"
@@ -671,6 +690,7 @@ def run_training():
             sr_weight=SR_WEIGHT,                        # 第 73 项:SR 求和权重
             reg_mode=REG_MODE,                          # 第 79 项:正则读法
             jw_order=JW_ORDER,                          # 第 80 项:JW 线性序(site = 第 80 项之前的全部 run)
+            no_gauge=NO_GAUGE,                          # 第 90 项:NO 轨道规范(G0 = 第 90 项之前的全部 run)
             force_coef=FORCE_COEF,                      # 第 82 项:力向量系数(2.0 = 第 82 项之前的全部 run)
             spring_mu=SPRING_MU,                        # 第 88 项(工程演示):SPRING 动量 μ(0 = 普通 SR)
             s0_mode=S0_MODE, s0_m=S0_M)                 # 第 76 项:初始子空间构造(window 时 s0_m = -1)

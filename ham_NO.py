@@ -31,6 +31,7 @@ NO 几何(块内排序,半满时 Nv = Nd = NL-1):
 
 import os
 import random
+import numpy as _np             # 只用于轨道规范 σ(第 90 项)
 from hyperpara import physics, L
 from NO_hf import no_geometry
 
@@ -55,6 +56,43 @@ NV = NL - 1                    # v 链长度 = n_α − 1
 ND = Nb - NL                   # d 链长度 = Nb − n_α(半满时 ND = NV)
 assert NV == ND == NL - 1, "半满情形必须 NV = ND = NL−1"
 assert H_NO.shape == (Nb + 1, Nb + 1)
+
+
+# ====================================================================
+# 轨道规范(第 90 项,任务 1):c_k → σ_k c_k,h_NO → D h_NO D,D = diag(σ),↑↓ 共用同一组 σ
+# ====================================================================
+# 论文没写 NO 轨道的符号约定。现行 G0 = NO_naive.py 的 eigh + Lanczos(β > 0)+ ⟨0|ρ|b⟩ ≥ 0,
+# 两条链 36 条键全为 +β,基态振幅沿链逐格交错(holistic/笔记/任务1_NO符号结构.md §3.4)。
+#   G1:σ_{v_j} = σ_{d_j} = (−1)^{j+1}          —— 只翻链:36 条链键全负,接口 5 条键不变
+#   G2:σ_{v_j} = (−1)^j,σ_{d_j} = (−1)^{j+1}  —— 再翻 v1:0–v1、b–v1 也变号;
+#                                                  离线测量(笔记 §9)中对尾部 + leak 构型对最优的规范
+# 物理上什么都不变:谱、E_REF、|c(s)|² 都不变;只有基态振幅的符号图样变成 c'(s) = ε(s) c(s),
+# ε(s) = Π_k σ_k^{n_k(s)},网络要学的符号结构随之改变。杂质(site 0)从不翻,
+# 所以 Kanamori 项(单轨道只有对角的 U n↑n↓;多轨道的交换 / 配对项只作用在杂质)不受影响。
+# 选择方式:环境变量 NO_GAUGE(import 时读取,默认 G0 = 现行)。main_training.py 的 gauge= 开关
+# 在 import 本模块之前写入它;离线脚本可直接设环境变量。G0 时 H_NO 是原对象,与之前逐位相同。
+GAUGES = ("G0", "G1", "G2")
+GAUGE = os.environ.get("NO_GAUGE", "G0") or "G0"
+assert GAUGE in GAUGES, f"NO_GAUGE 只能是 {GAUGES},收到 {GAUGE!r}"
+
+
+def gauge_signs(name=None):
+    """按 site_no 返回长度 Nb+1 的 σ(imp = 0、b = 1、v_j = 1 + j、d_j = NL + j)。"""
+    name = GAUGE if name is None else name
+    sig = _np.ones(Nb + 1)
+    if name in ("G1", "G2"):
+        for j in range(1, NV + 1):
+            sig[1 + j] = (-1.0) ** (j + 1) if name == "G1" else (-1.0) ** j
+        for j in range(1, ND + 1):
+            sig[NL + j] = (-1.0) ** (j + 1)
+    return sig
+
+
+H_NO_G0 = H_NO                 # 现行规范下的原矩阵(只供诊断 / 自检)
+if GAUGE != "G0":
+    _sig = gauge_signs()
+    H_NO = _sig[:, None] * H_NO * _sig[None, :]          # h'_ij = σ_i h_ij σ_j,对角元不变
+    print(f"[ham_NO] 轨道规范 = {GAUGE}(非默认),翻转的 site_no = {[k for k in range(Nb + 1) if _sig[k] < 0]}")
 
 
 # ====================================================================
