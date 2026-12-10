@@ -53,9 +53,12 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
                                          第 7 个参数:λ 整体缩放(第 51 项诊断,λ(t) = 0.01 × 论文调度),
                                          文件名再加 "-lam0.01";不给时为 1(论文调度)。
     python main_training.py 0 1000 1024 0 logs/train_NS1024_seed0_4e0d913-dirty.npz 300 0.01 in
-                                         第 8 个参数:SR 力向量用的局部能量(第 52 项诊断)。"full"(默认)= 论文写法,含 leak;
-                                         "in" = 只用 S 内部分,力为 E_S(严格 Rayleigh 商)的严格梯度,文件名再加 "-ein"。
-                                         "in" 只能与冻结 S 同时使用(偏离论文 Eq. S3,只作诊断)。
+                                         第 8 个参数:SR 力向量用的局部能量(第 52 项加入)。"full"(默认)= 含 leak 的读法;
+                                         "in" = 只用 S 内部分,力为 E_S(严格 Rayleigh 商)的严格梯度,文件名再加 "-ein";
+                                         此时读数(打印的 E / rel、npz 的 E / rel_err)也改用 E_S,E_θ 另存 npz 的 E_theta。
+                                         12-10 起 "in" 可与可变 S 同用(无 leak 读法的复现检验),不必冻结:
+    python main_training.py 0 1000 1024 0 - - 1 in gauge=G1
+                                         第 5–7 个参数写 "- - 1" 占位(不冻结、λ 不缩放),S 照常扩展 / 截断。
     python main_training.py 0 1000 1024 0 - - 0.01
                                          第 5、6 个参数写 "-" = 不冻结(正常协议,S 可变),只用第 7 个参数缩放 λ
                                          (第 54 项),文件名加 "-lam0.01"。
@@ -258,8 +261,11 @@ LAM_SCALE = float(sys.argv[7]) if len(sys.argv) > 7 else 1.0
 if LAM_SCALE != 1.0:
     import sr_jvp as _sr_mod
     _sr_mod.LAM_SCALE = LAM_SCALE
-# 力向量的局部能量(第 52 项,诊断用):命令行第 8 个参数 "full"(默认,含 leak)或 "in"(只用 S 内,E_S 的严格梯度)。
-# 通过修改 sr_jvp.ELOC_MODE 生效。"in" 必须与冻结 S 同用:S 可变时会重演第 34 项的截断贪心爬山与塌缩。
+# 力向量的局部能量(第 52 项加入):命令行第 8 个参数 "full"(默认,含 leak)或 "in"(只用 S 内,E_S 的严格梯度)。
+# 通过修改 sr_jvp.ELOC_MODE 生效。"in" 时读数改用 E_S(见 subspace_iteration 第 (7) 步与 diag_split 的 readout)。
+# 12-10 去掉"in 必须冻结 S"的断言:用户把无 leak 定性为复现读法(论文 S6/S7 未写明 E_loc 内层求和范围),
+# 要在论文的扩展 + 截断协议下原样检验它。第 34 项(旧初始化)S 可变时塌缩的前兆:N_eff → 1、spread(S) 逐轮上升、
+# 补邻数与换入数暴涨;这些在 [SR] 行与主循环行照常打印,含 leak 的 E_loc、T₃、E_U 作为旁观量照算。
 ELOC_MODE = sys.argv[8] if len(sys.argv) > 8 else "full"
 assert ELOC_MODE in ("full", "in"), f"第 8 个参数只能是 full 或 in,收到 {ELOC_MODE!r}"
 # 从快照续训但 S 照常扩展 / 截断(第 55 项):命令行第 9 个参数 "free"。
@@ -271,8 +277,6 @@ RESUME_FREE = (RESUME_MODE == "free")
 if RESUME_FREE:
     assert FREEZE_SRC is not None, "第 9 个参数 free 需要第 5、6 个参数给出来源快照"
 if ELOC_MODE != "full":
-    assert FREEZE_SRC is not None and not RESUME_FREE, \
-        "ELOC_MODE = in 只能与冻结 S 同时使用(第 5、6 个参数,且第 9 个参数不能是 free),见第 34 项"
     import sr_jvp as _sr_mod
     _sr_mod.ELOC_MODE = ELOC_MODE
 if FREEZE_SRC is not None:
@@ -421,7 +425,10 @@ def subspace_iteration(model, S, NS_t, it, ops, timers, tag="iter", freeze=False
     # E 已在 S_next 上求得;参数更新要到下一轮前向才生效。
     # 只打印主循环独有的量;λ / lr / N_eff / max|E_loc| / ‖δ‖/‖θ‖ / resid
     # 由 sr_jvp.py 的 [SR] 行输出,此处不再重复。
-    rel_err = abs(E - E_REF) / abs(E_REF)
+    # 读数:默认(full)为 E_θ(含 leak);ELOC_MODE = in 时为 E_S = ⟨ψ_S|H|ψ_S⟩/⟨ψ_S|ψ_S⟩,
+    # 即损失本身(变分,≥ E_exact(S))。不改 E 本身:diag.step 仍需要 E_θ 来做 T₁+T₂+T₃ 恒等式检查。
+    E_read = info["E_S"] if ELOC_MODE == "in" else E
+    rel_err = abs(E_read - E_REF) / abs(E_REF)
     overlap = len(set(S) & set(S_next))       # 旧构型保留数
     max_prob = float(prob_norm[top_idx].max())   # 冻结时 top_idx 不按概率排序,取 max 与正常模式含义一致
     print(
@@ -431,7 +438,7 @@ def subspace_iteration(model, S, NS_t, it, ops, timers, tag="iter", freeze=False
         f"保留={overlap:3d}/{NS_t}  "
         f"pmax={max_prob:.3e}  "
         f"spread={raw_spread:5.1f}  "
-        f"E={E:.10f}  "
+        f"E={E_read:.10f}  "
         f"rel={rel_err:.3e}"
     )
     return model, S_next, E, info, Se_idx2, logpsi_all
@@ -523,7 +530,9 @@ def run_training():
         name_tag += "-f1"                     # 第 82 项:力向量系数 1(NetKet ≤ 3.11 写法)
     if SPRING_MU != 0.0:
         name_tag += f"-mu{SPRING_MU:g}"       # 第 88 项(工程演示):SPRING 动量 μ
-    diag =SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag)
+    # readout:npz 的 E / rel_err 记哪个能量(scan_logs 读 rel_err)。in 模式记 E_S,E_θ 另存 E_theta。
+    diag =SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag,
+                           readout=("E_S" if ELOC_MODE == "in" else "E_theta"))
     # ---- 本次运行生效的全部配置(写进 log 开头,便于事后核对,不必再靠 commit 号去查 hyperpara.py)----
     print(f"[配置] physics: No={physics.No}, Nb={physics.Nb}, t={physics.t}, U={physics.U}, "
           f"J={physics.J}, V={physics.V}, mu={physics.mu}")
@@ -548,7 +557,7 @@ def run_training():
                "rel": "S + λ·diag(S)(纯相对正则,引文 [10] 原式,第 79 项)"}[_sr.REG_MODE]
     print(f"[配置] SR:      正则 {reg_str};CG {'热启动' if _sr.CG_WARM_START else '冷启动 x0=0'};"
           f"λ 缩放 LAM_SCALE = {_sr.LAM_SCALE:g}{'(论文调度)' if _sr.LAM_SCALE == 1.0 else '(诊断,偏离论文)'};"
-          f"力向量 E_loc = {_sr.ELOC_MODE}{'(含 leak,论文写法)' if _sr.ELOC_MODE == 'full' else '(只用 S 内,E_S 严格梯度,诊断)'};"
+          f"力向量 E_loc = {_sr.ELOC_MODE}{'(含 leak,论文写法)' if _sr.ELOC_MODE == 'full' else '(只用 S 内 = 无 leak,E_S 严格梯度;读数 E / rel 为 E_S)'};"
           f"求和权重 {_sr.SR_WEIGHT}{'(P_θ 加权,论文 Eq. S6–S7)' if _sr.SR_WEIGHT == 'p' else '(S 上等权,读法检验,偏离论文文字)'}")
     print(f"[配置] 力向量:  系数 FORCE_COEF = {_sr.FORCE_COEF:g}"
           + ("(默认,NetKet ≥ 3.12 写法)" if _sr.FORCE_COEF == 2.0

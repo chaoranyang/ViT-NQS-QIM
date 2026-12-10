@@ -22,6 +22,9 @@ diag_split.py —— 误差分解诊断(只读,不参与训练的任何计算)
 
 二、在主训练中的用法(SplitDiagnostics 类)
     diag = SplitDiagnostics(NS, seed, max_iter, n_iter, E_REF)   # 训练开始前;此后所有 print 同时写进 log
+        readout="E_theta"(默认):npz 的 E / rel_err 记 E_θ(含 leak 的估计量,论文写法)。
+        readout="E_S"(main_training 的 ELOC_MODE = in,无 leak 读法):E / rel_err 记 E_S(损失本身),
+            E_θ 另记在 E_theta;T₁/T₂/T₃ 的定义与恒等式检查不变(仍用 E_θ),T₃ 成为旁观量。
     diag.step(it, E, info, S_next, Se_idx2, logpsi_all, get_conn)  # 每轮 sr_update 之后
     diag.finish()                                                  # 训练结束:E_ex(U)、r_L、汇总、存盘
 
@@ -345,15 +348,21 @@ class SplitDiagnostics:
     # 窗口外构型诊断(window_stats,与 E_U 同频):含义见 window_stats 的说明
     WIN_KEYS = ("nOutS", "nBlock", "nBlockOut", "T1_perf", "r_block", "r_out", "r_in", "gap_block")
 
-    def __init__(self, NS, seed, max_iter, n_iter, E_REF, name_tag=""):
+    def __init__(self, NS, seed, max_iter, n_iter, E_REF, name_tag="", readout="E_theta"):
         self.NS, self.seed, self.max_iter, self.n_iter, self.E_REF = NS, seed, max_iter, n_iter, E_REF
+        # 读数口径(12-10):E_S 时 rec["E"] / rec["rel_err"] 记 S 内 Rayleigh 商,E_θ 另记 rec["E_theta"];
+        # 默认 E_theta 时记录内容、npz 字段与之前完全相同(不新增 E_theta 字段)。
+        assert readout in ("E_theta", "E_S"), f"readout 只能是 E_theta 或 E_S,收到 {readout!r}"
+        self.readout = readout
+        self.last_E_theta = np.nan     # 末轮 E_θ,用于求 r_L(readout = E_S 时 rec["E"] 不再是 E_θ)
         self.diag_every = diag_every_for(NS)
         self.commit = git_commit_tag()
         self.base = unique_base_path(NS, seed, self.commit, name_tag)
         # 主程序附加的数组(如 W_embed 快照),每次存盘原样写进 npz;由调用方直接赋值更新
         self.extra_arrays = {}
         # 逐轮记录;下标 == iteration,未计算的轮保持 nan
-        self.rec = {k: np.full(max_iter, np.nan) for k in self.REC_KEYS + self.WIN_KEYS}
+        extra_keys = ("E_theta",) if readout == "E_S" else ()
+        self.rec = {k: np.full(max_iter, np.nan) for k in self.REC_KEYS + self.WIN_KEYS + extra_keys}
         self.win_snap = None           # 最近一次 window_stats 的逐构型数组,存 npz 供画散点图
         self.win_snap_iter = -1
         self.H_UU_last = None          # 末轮的 H_UU,用于求 E_exact(U)
@@ -371,6 +380,8 @@ class SplitDiagnostics:
         print(f"[诊断] NS={NS}  SEED={seed}  commit={self.commit}  "
               f"T₁/T₂/F_S 每 {self.diag_every} 轮,E_U 每 {EU_EVERY} 轮")
         print(f"[诊断] 终端输出 → {self.base}.log;逐轮指标 → {self.base}.npz")
+        if readout == "E_S":   # 默认不打印,log 开头与之前一致
+            print("[诊断] 读数 = E_S(S 内严格 Rayleigh 商,无 leak 读法);npz 的 E / rel_err 为 E_S,E_θ 另存 E_theta")
 
     # ---------------- 每轮调用 ----------------
     def step(self, it, E, info, S_next, Se_idx, logpsi_all, get_conn_fn=get_conn):
@@ -380,8 +391,13 @@ class SplitDiagnostics:
         """
         E_REF = self.E_REF
         last = (it == self.n_iter - 1)
-        self.rec["E"][it] = E
-        self.rec["rel_err"][it] = (E - E_REF) / abs(E_REF)   # 带符号:E_θ 可低于 E_REF
+        # 读数:默认 E_θ;readout = E_S 时取 info["E_S"](每轮都由 sr_update 算好,无额外开销)
+        E_read = info["E_S"] if self.readout == "E_S" else E
+        self.rec["E"][it] = E_read
+        self.rec["rel_err"][it] = (E_read - E_REF) / abs(E_REF)   # 带符号:E_θ 可低于 E_REF;E_S 只会因 E_REF 误差略低
+        if self.readout == "E_S":
+            self.rec["E_theta"][it] = E
+        self.last_E_theta = E
 
         if it % self.diag_every == 0 or last:
             # S 内精确基态(由 sr_update 收集的 H_SS 矩阵元稠密对角化)
@@ -445,7 +461,8 @@ class SplitDiagnostics:
         E_REF, n = self.E_REF, self.n_done
         i_last = n - 1
         E_ex_U = exact_U(self.H_UU_last) if self.H_UU_last is not None else float("nan")
-        r_L = split_terms(self.rec["E"][i_last], self.last_E_S, self.last_L_re,
+        # r_L 只用 E_S、Re L,E_θ 参数只影响恒等式;用 last_E_theta 而非 rec["E"],readout = E_S 时也正确
+        r_L = split_terms(self.last_E_theta, self.last_E_S, self.last_L_re,
                           self.last_E_ex_S, E_REF)["r_L"]
         self._save(extra=dict(E_ex_U_final=E_ex_U, r_L_final=r_L))
 
@@ -457,7 +474,8 @@ class SplitDiagnostics:
         print("\n" + "=" * 70)
         print(f"[误差分解汇总] NS={self.NS}  SEED={self.seed}  commit={self.commit}  共 {n} 轮")
         print(f"{'':16s}{'末轮':>14s}{f'最后 {TAIL} 轮中位数':>22s}")
-        for key, name in (("rel_err", "rel(E_θ)"), ("T1", "T₁ 子空间"), ("T2", "T₂ 拟合+优化"),
+        rel_name = "rel(E_S)" if self.readout == "E_S" else "rel(E_θ)"
+        for key, name in (("rel_err", rel_name), ("T1", "T₁ 子空间"), ("T2", "T₂ 拟合+优化"),
                           ("T3", "T₃ leak")):
             print(f"{name:14s}{self.rec[key][i_last]:>+16.4e}{tail_median(key):>+22.4e}")
         print(f"{'1−F_S':14s}{1.0 - self.rec['F_S'][i_last]:>+16.4e}")

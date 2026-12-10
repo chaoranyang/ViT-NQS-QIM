@@ -177,8 +177,11 @@ def schedule(it):
 #   "full" = 论文 Eq. S3 写法,E_loc 含 S 外邻居(leak),力 = E_θ = E_S + Re L 的"梯度"(默认,行为不变);
 #   "in"   = 只用 S 内部分,z = E_loc_in − E_S,力 f = 2 O_flatᵀ y_in 是 S 内严格 Rayleigh 商 E_S 的严格梯度
 #            (第 34 项用中心差分验证过这一写法)。物理作用:把 leak 从损失里拿掉,SR 追的就是 T₂ 本身。
-# 只允许与冻结 S 同时使用(main_training.py 中有断言):S 可变时第 34 项的"截断贪心爬山"会让训练塌缩。
-# E_θ、T₁/T₂/T₃ 等诊断量照旧计算,只有力向量 f 改变。由 main_training.py 的命令行第 8 个参数设置。
+# 12-10 起可与可变 S 同用(无 leak 读法的复现检验;第 34 项在旧初始化下 S 可变时塌缩,见调试日志)。
+# 与第 34 项(commit 1097e5c)的 compute_eloc_S 相比:同一 θ、同一 S 下 E_loc_in 是同一组项、同一累加顺序,
+# 所以力、QGT、截断逐位相同;区别只是这里仍补邻并算含 leak 的 E_loc,作旁观诊断(T₃、E_U)。
+# E_θ、T₁/T₂/T₃ 等诊断量照旧计算,只有力向量 f 改变;本函数返回的 E 仍是 E_θ,
+# 读数换成 E_S 由 main_training.py / diag_split.py 完成。由 main_training.py 的命令行第 8 个参数设置。
 ELOC_MODE = "full"
 # SR 求和权重(第 73 项读法检验;交接文档 66- 第 7.8 节、最后的绝望讨论.md 第 2.10 节):
 #   "p"       (默认,论文补充材料 Eq. S6–S7):S 矩阵、力向量都按 P_θ(s) = |ψ|²/Σ_S|ψ|² 加权,
