@@ -142,6 +142,33 @@ LAM_CAP = None
 #   SPRING_MU = 0.0(默认):不进入新分支,数值与之前逐位相同。只与 REG_MODE = "shift"、CG 冷启动合用(main_training.py 中断言)。
 #   由命令行 mu=μ 设置。
 SPRING_MU = 0.0
+# 第 95 项【工程演示,非论文协议】:参数更新步长截断(相当于 optax.chain(clip_by_global_norm, sgd(lr)))。
+#   SR 解出 x 之后,若 ‖x‖ > CLIP_REL·‖θ‖,把 x 整体按比例缩到 CLIP_REL·‖θ‖,再做 θ ← θ − lr·x。
+#   比较的量就是 [SR] 行一直打印的 ‖δ‖/‖θ‖(= ‖x‖/‖θ‖,未乘 lr),所以阈值可以直接对照历史 log:
+#   B0(4e0d913 seed 0)前 20 轮 0.08 → 0.02,第 100 轮后 ≤ 2e-3;第 54 项(λ×0.01 从第 0 轮起)前 15 轮 0.47 → 0.11,
+#   第 15 轮单步 16 后发散;第 72 项(第 150 轮起 λ×0.01)第 150 轮 0.02,其后 1e-3 – 6e-3。
+#   物理作用:小 λ 下 ‖x‖ 主要来自软方向(x_k = f_k/(σ_k² + λ)),截断压掉的正是这些"不降 S 内能量、却改动 S 外振幅"
+#   的大步;后期 ‖x‖/‖θ‖ 远低于阈值,截断不生效,小 λ 的加速保留。只缩放步长、不改方向。
+#   CLIP_REL = None(默认):不截断,更新用的就是 delta 本身,数值与之前逐位相同。由命令行 clip=c 设置。
+CLIP_REL = None
+# 第 95 项【工程演示,非论文协议】:λ 在两轮之间对数线性地降到 factor 倍,之后保持(lamdrop=t0,t1,factor)。
+#   λ(t) = 线性调度 × g(t),g = 1(t ≤ t0),g = factor^{(t − t0)/(t1 − t0)}(t0 < t < t1),g = factor(t ≥ t1);lr 不变。
+#   物理作用:同第 72 项(第 150 轮起 λ×0.01)的"前期大 λ 护住、后期解锁",但用 50 轮平滑下降代替一步突降,
+#   避免二次模型在刚解锁的软方向上一步越出可信域(第 72 项的 10–30 倍冲高)。
+#   LAM_DROP = None(默认):不进入新分支,数值与之前逐位相同。只与 SCHED_MODE = "linear" 且不用 LAM_T / LAM_B 时合用。
+LAM_DROP = None
+
+
+def lam_drop_factor(it):
+    """第 95 项:λ 的额外倍数 g(it)(见 LAM_DROP 的注释);LAM_DROP = None 时恒为 1。"""
+    if LAM_DROP is None:
+        return 1.0
+    t0, t1, fac = LAM_DROP
+    if it <= t0:
+        return 1.0
+    if it >= t1:
+        return float(fac)
+    return float(fac) ** ((it - t0) / (t1 - t0))
 
 
 def schedule(it):
@@ -167,6 +194,9 @@ def schedule(it):
         if LAM_B is not None:
             # 第 85 项:引文 [10] 原式 λ = max(λ₀·bᵗ, λ_min);lr 不受影响
             lam_lin = max(train_cfg.diag_shift_init * LAM_B ** it, train_cfg.diag_shift_final)
+        if LAM_DROP is not None:
+            # 第 95 项:线性调度之上再乘 g(it),第 t0–t1 轮对数线性降到 factor 倍;lr 不受影响
+            lam_lin = lam_lin * lam_drop_factor(it)
         return lr_lin, lam_lin
     if SCHED_MODE == "geo_lam":
         return lr_lin, lam_geo
@@ -477,6 +507,14 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
                   / max(np.linalg.norm(f_solve), 1e-30))
     n_bad_delta = int(np.sum(~np.isfinite(delta)))
 
+    # ---- 7.5 第 95 项:步长截断(CLIP_REL = None 时 delta_step 就是 delta 本身,数值不变)----
+    # 只缩放实际用于更新的步长;ops.last_delta、resid、打印的 ‖δ‖/‖θ‖ 仍是 CG 的原解,便于和历史 log 对照。
+    clip_scale = 1.0
+    delta_step = delta
+    if CLIP_REL is not None and np.isfinite(delta_ratio) and delta_ratio > CLIP_REL:
+        clip_scale = CLIP_REL / delta_ratio
+        delta_step = delta * clip_scale
+
     warn = []
     if n_bad_eloc:
         warn.append(f"E_loc非有限×{n_bad_eloc}")
@@ -495,10 +533,11 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
           f"√Var={var_eloc**0.5:.1e} massS={mass_S:.3f} cg={cg_info}{flag}"
           + (f" E_w={E_w:.10f}" if SR_WEIGHT != "p" else "")    # 等权时另记等权平均能量;默认输出不变
           + (f" 死方向={n_dead}" if REG_MODE == "rel" else "")    # 第 79 项:被排除的零方向个数
-          + (f" mom={spring_mom:.2e} cos={spring_cos:+.3f}" if SPRING_MU > 0 else ""))   # 第 88 项:SPRING 动量监控
+          + (f" mom={spring_mom:.2e} cos={spring_cos:+.3f}" if SPRING_MU > 0 else "")    # 第 88 项:SPRING 动量监控
+          + (f" clip={clip_scale:.3e}" if CLIP_REL is not None else ""))   # 第 95 项:步长缩放倍数(1 = 未截断)
 
-    # ---- 8. 参数更新:θ ← θ − η·x(NetKet 原样,无任何拦截)----
-    model_new = nnx.merge(ops.graphdef, ops.unravel(vec - lr * delta))
+    # ---- 8. 参数更新:θ ← θ − η·x(默认 NetKet 原样;第 95 项 clip 时 x 已按比例缩放)----
+    model_new = nnx.merge(ops.graphdef, ops.unravel(vec - lr * delta_step))
 
     info = {
         "E": E,
@@ -507,6 +546,7 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
         "neff": neff,
         "max_eloc": max_eloc,
         "delta_ratio": delta_ratio,
+        "clip_scale": clip_scale,  # 第 95 项:步长缩放倍数(默认恒为 1.0)
         "resid": resid,
         "n_bad_eloc": n_bad_eloc,
         "n_bad_delta": n_bad_delta,

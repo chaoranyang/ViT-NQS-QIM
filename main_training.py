@@ -105,6 +105,12 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
                                          【工程演示,非论文协议】(第 88 项):SR 改为 SPRING,(S + λI)x_t = f + λμ·x_{t−1},
                                          λ、lr 仍按论文字面调度;[SR] 行多打印 mom、cos。只与 reg=shift、CG 冷启动合用。
                                          文件名加 "-mu0.9",npz 记 spring_mu(默认 0)。
+    python main_training.py 0 400 1024 0 - - 0.01 clip=0.05
+                                         【工程演示,非论文协议】(第 95 项):SR 解出的 x 若 ‖x‖/‖θ‖ > 0.05 则整体缩到 0.05
+                                         再更新;[SR] 行多打印 clip(缩放倍数)。文件名加 "-clip0.05",npz 记 clip_rel(默认 −1)。
+    python main_training.py 0 400 1024 0 - - 1 in lamdrop=100,150,0.01
+                                         【工程演示,非论文协议】(第 95 项):λ 在第 100–150 轮对数线性降到 0.01 倍后保持,lr 不变。
+                                         文件名加 "-drop100-150x0.01",npz 记 lam_drop(默认 [−1, −1, −1])。
                                          形如 key=value 的参数(可写在任意位置,不占位置参数的序号):
                                          初始化 / 归一化读法覆盖(第 56 项读法扫描,交接文档 53- 第 7.8 节),
                                          键为 embed / ff(normal0.01 | lecun)、pos(位置编码标准差)、ln(complex | flax),
@@ -214,6 +220,23 @@ if SPRING_MU != 0.0:
     assert REG_MODE == "shift", f"mu 只与 reg=shift(默认)合用,收到 reg={REG_MODE}"
     assert not _sr_mod.CG_WARM_START, "mu 只与 CG 冷启动合用(动量已在右端,热启动会重复计入)"
     _sr_mod.SPRING_MU = SPRING_MU
+# 第 95 项【工程演示,非论文协议】:clip=c 时 SR 解出的 x 若 ‖x‖/‖θ‖ > c 则整体缩到 c(再乘 lr 更新);
+# lamdrop=t0,t1,factor 时 λ 在第 t0–t1 轮对数线性降到 factor 倍、之后保持。不给时与之前逐位相同。
+# 读法与依据见 sr_jvp.CLIP_REL / sr_jvp.LAM_DROP 的注释。
+_CLIP_ARG = _INIT_OVER.pop("clip", None)
+CLIP_REL = float(_CLIP_ARG) if _CLIP_ARG is not None else None
+if CLIP_REL is not None:
+    assert CLIP_REL > 0.0, f"clip 须为正数,收到 {CLIP_REL}"
+    _sr_mod.CLIP_REL = CLIP_REL
+_DROP_ARG = _INIT_OVER.pop("lamdrop", None)
+LAM_DROP = None
+if _DROP_ARG is not None:
+    _t0, _t1, _fac = _DROP_ARG.split(",")
+    LAM_DROP = (int(_t0), int(_t1), float(_fac))
+    assert 0 <= LAM_DROP[0] < LAM_DROP[1] < train.max_iter, f"lamdrop 须满足 0 ≤ t0 < t1 < {train.max_iter},收到 {LAM_DROP}"
+    assert 0.0 < LAM_DROP[2] < 1.0, f"lamdrop 的倍数须在 (0, 1) 内,收到 {LAM_DROP[2]}"
+    assert SCHED_MODE == "linear" and LAM_T is None and LAM_B is None, "lamdrop 只与 sched=linear 合用,且不与 lamT / lamb 同给"
+    _sr_mod.LAM_DROP = LAM_DROP
 # 逐轮换入追踪(第 63 项,只读诊断):trace=1 时每轮多打印一行 [换入],列出新进入 S 的构型(p 名次、激发深度、|E_loc|、
 # 主邻居是否在 S 内)与 |E_loc| 最大的构型。只在 SR 更新之后另算一遍局部能量,不改变任何训练数值。
 TRACE = _INIT_OVER.pop("trace", "0") not in ("0", "")
@@ -530,6 +553,10 @@ def run_training():
         name_tag += "-f1"                     # 第 82 项:力向量系数 1(NetKet ≤ 3.11 写法)
     if SPRING_MU != 0.0:
         name_tag += f"-mu{SPRING_MU:g}"       # 第 88 项(工程演示):SPRING 动量 μ
+    if LAM_DROP is not None:
+        name_tag += f"-drop{LAM_DROP[0]}-{LAM_DROP[1]}x{LAM_DROP[2]:g}"   # 第 95 项(工程演示):λ 平滑降到 factor 倍
+    if CLIP_REL is not None:
+        name_tag += f"-clip{CLIP_REL:g}"      # 第 95 项(工程演示):步长截断 ‖x‖/‖θ‖ ≤ c
     # readout:npz 的 E / rel_err 记哪个能量(scan_logs 读 rel_err)。in 模式记 E_S,E_θ 另存 E_theta。
     diag =SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag,
                            readout=("E_S" if ELOC_MODE == "in" else "E_theta"))
@@ -565,6 +592,12 @@ def run_training():
     if _sr.SPRING_MU > 0:   # 默认不打印,log 开头与之前一致
         print(f"[配置] SPRING:  μ = {_sr.SPRING_MU:g},(S + λI)x_t = f + λμ·x_{{t−1}}(第 88 项,工程演示,非论文协议;"
               f"持续方向 λ_eff → (1−μ)λ = {1 - _sr.SPRING_MU:g}λ)")
+    if _sr.CLIP_REL is not None:   # 默认不打印,log 开头与之前一致
+        print(f"[配置] 步长截断: ‖x‖/‖θ‖ > {_sr.CLIP_REL:g} 时整体缩到 {_sr.CLIP_REL:g}(第 95 项,工程演示,非论文协议)")
+    if _sr.LAM_DROP is not None:
+        print(f"[配置] λ 平滑下降: 第 {_sr.LAM_DROP[0]}–{_sr.LAM_DROP[1]} 轮对数线性降到 {_sr.LAM_DROP[2]:g} 倍后保持"
+              f"(第 95 项,工程演示,非论文协议)"
+              + "".join(f";第 {t} 轮 λ={_sr.schedule(t)[1] * _sr.LAM_SCALE:.2e}" for t in (0, 100, 125, 150, 300, 399)))
     print(f"[配置] 调度:    {_sr.SCHED_MODE}" + {"linear": "(lr、λ 都线性插值,默认)",
           "geo_lam": "(λ 几何插值、lr 线性,第 58 项读法)", "geo": "(lr、λ 都几何插值,第 58 项读法)"}[_sr.SCHED_MODE]
           + (f";λ 只在前 {_sr.LAM_T} 轮线性降到终值、之后保持,lr 仍 {train.max_iter} 轮(第 84 项读法)"
@@ -702,6 +735,8 @@ def run_training():
             no_gauge=NO_GAUGE,                          # 第 90 项:NO 轨道规范(G0 = 第 90 项之前的全部 run)
             force_coef=FORCE_COEF,                      # 第 82 项:力向量系数(2.0 = 第 82 项之前的全部 run)
             spring_mu=SPRING_MU,                        # 第 88 项(工程演示):SPRING 动量 μ(0 = 普通 SR)
+            clip_rel=CLIP_REL if CLIP_REL is not None else -1.0,   # 第 95 项(工程演示):步长截断阈值(−1 = 不截断)
+            lam_drop=np.asarray(LAM_DROP if LAM_DROP is not None else (-1, -1, -1.0), dtype=float),  # 第 95 项:(t0, t1, factor)
             s0_mode=S0_MODE, s0_m=S0_M)                 # 第 76 项:初始子空间构造(window 时 s0_m = -1)
 
     # ---- 0.3 正式训练的初始子空间 ----
