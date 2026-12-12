@@ -108,6 +108,10 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
     python main_training.py 0 400 1024 0 - - 0.01 clip=0.05
                                          【工程演示,非论文协议】(第 95 项):SR 解出的 x 若 ‖x‖/‖θ‖ > 0.05 则整体缩到 0.05
                                          再更新;[SR] 行多打印 clip(缩放倍数)。文件名加 "-clip0.05",npz 记 clip_rel(默认 −1)。
+    python main_training.py 0 500 1024 0 - - 1 in muramp=100,150,0.97
+                                         【工程演示,非论文协议】(第 97 项):SPRING 延迟开启,第 100 轮前普通 SR,
+                                         第 100–150 轮 μ 从 0 升到 0.97(1−μ 对数线性),之后保持;λ、lr 仍按字面调度。
+                                         文件名加 "-mu0.97-ramp100-150",npz 记 spring_ramp(默认 [−1, −1, −1])。
     python main_training.py 0 500 1024 0 - - 1 in hb=0.9
                                          (第 96 项):SR 之后接 heavy-ball 动量(= optax.sgd(lr, momentum=0.9)),
                                          m ← 0.9m + x,θ ← θ − lr·m;[SR] 行多打印 hb_gain、hb_cos、‖m‖/‖θ‖。
@@ -219,6 +223,17 @@ _sr_mod.FORCE_COEF = FORCE_COEF
 # 不给时 SPRING_MU = 0,不进入新分支,与之前逐位相同。读法与依据见 sr_jvp.SPRING_MU 的注释。
 _MU_ARG = _INIT_OVER.pop("mu", None)
 SPRING_MU = float(_MU_ARG) if _MU_ARG is not None else 0.0
+# 第 97 项【工程演示,非论文协议】:muramp=t0,t1,μ 时 SPRING 延迟开启,μ 在第 t0–t1 轮从 0 升到 μ(1−μ 对数线性),之后保持。
+# 不给时 SPRING_RAMP = None,与之前逐位相同。读法与依据见 sr_jvp.SPRING_RAMP 的注释。
+_RAMP_ARG = _INIT_OVER.pop("muramp", None)
+SPRING_RAMP = None
+if _RAMP_ARG is not None:
+    assert _MU_ARG is None, "muramp 不与 mu 同给(muramp 自带 μ_max)"
+    _r0, _r1, _rmu = _RAMP_ARG.split(",")
+    SPRING_RAMP = (int(_r0), int(_r1), float(_rmu))
+    assert 0 <= SPRING_RAMP[0] < SPRING_RAMP[1], f"muramp 须满足 0 ≤ t0 < t1,收到 {SPRING_RAMP}"
+    SPRING_MU = SPRING_RAMP[2]
+    _sr_mod.SPRING_RAMP = SPRING_RAMP
 if SPRING_MU != 0.0:
     assert 0.0 < SPRING_MU < 1.0, f"mu 须在 (0, 1) 内,收到 {SPRING_MU}"
     assert REG_MODE == "shift", f"mu 只与 reg=shift(默认)合用,收到 reg={REG_MODE}"
@@ -565,6 +580,8 @@ def run_training():
         name_tag += "-f1"                     # 第 82 项:力向量系数 1(NetKet ≤ 3.11 写法)
     if SPRING_MU != 0.0:
         name_tag += f"-mu{SPRING_MU:g}"       # 第 88 项(工程演示):SPRING 动量 μ
+    if SPRING_RAMP is not None:
+        name_tag += f"-ramp{SPRING_RAMP[0]}-{SPRING_RAMP[1]}"   # 第 97 项(工程演示):SPRING 延迟开启的时间窗
     if LAM_DROP is not None:
         name_tag += f"-drop{LAM_DROP[0]}-{LAM_DROP[1]}x{LAM_DROP[2]:g}"   # 第 95 项(工程演示):λ 平滑降到 factor 倍
     if CLIP_REL is not None:
@@ -606,6 +623,10 @@ def run_training():
     if _sr.SPRING_MU > 0:   # 默认不打印,log 开头与之前一致
         print(f"[配置] SPRING:  μ = {_sr.SPRING_MU:g},(S + λI)x_t = f + λμ·x_{{t−1}}(第 88 项,工程演示,非论文协议;"
               f"持续方向 λ_eff → (1−μ)λ = {1 - _sr.SPRING_MU:g}λ)")
+    if _sr.SPRING_RAMP is not None:
+        print(f"[配置] SPRING 延迟开启: 第 {_sr.SPRING_RAMP[0]}–{_sr.SPRING_RAMP[1]} 轮 μ 从 0 升到 {_sr.SPRING_RAMP[2]:g}"
+              f"(1−μ 对数线性;第 97 项,工程演示,非论文协议)"
+              + "".join(f";第 {t} 轮 μ={_sr.spring_mu_at(t):.4f}" for t in (0, 100, 101, 125, 150, 300)))
     if _sr.CLIP_REL is not None:   # 默认不打印,log 开头与之前一致
         print(f"[配置] 步长截断: ‖x‖/‖θ‖ > {_sr.CLIP_REL:g} 时整体缩到 {_sr.CLIP_REL:g}(第 95 项,工程演示,非论文协议)")
     if _sr.MOMENTUM_MU is not None:   # 默认不打印,log 开头与之前一致
@@ -753,6 +774,7 @@ def run_training():
             no_gauge=NO_GAUGE,                          # 第 90 项:NO 轨道规范(G0 = 第 90 项之前的全部 run)
             force_coef=FORCE_COEF,                      # 第 82 项:力向量系数(2.0 = 第 82 项之前的全部 run)
             spring_mu=SPRING_MU,                        # 第 88 项(工程演示):SPRING 动量 μ(0 = 普通 SR)
+            spring_ramp=np.asarray(SPRING_RAMP if SPRING_RAMP is not None else (-1, -1, -1.0), dtype=float),  # 第 97 项:(t0, t1, μ_max)
             clip_rel=CLIP_REL if CLIP_REL is not None else -1.0,   # 第 95 项(工程演示):步长截断阈值(−1 = 不截断)
             hb_mu=MOMENTUM_MU if MOMENTUM_MU is not None else -1.0,   # 第 96 项:heavy-ball 动量 μ(−1 = 不用)
             lam_drop=np.asarray(LAM_DROP if LAM_DROP is not None else (-1, -1, -1.0), dtype=float),  # 第 95 项:(t0, t1, factor)

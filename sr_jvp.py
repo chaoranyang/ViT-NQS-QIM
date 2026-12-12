@@ -142,6 +142,25 @@ LAM_CAP = None
 #   SPRING_MU = 0.0(默认):不进入新分支,数值与之前逐位相同。只与 REG_MODE = "shift"、CG 冷启动合用(main_training.py 中断言)。
 #   由命令行 mu=μ 设置。
 SPRING_MU = 0.0
+# 第 97 项【工程演示,非论文协议】:SPRING 的 μ 按时间开启(延迟 SPRING)。
+#   SPRING_RAMP = (t0, t1, μ_max):第 t ≤ t0 轮 μ = 0(普通 SR,前期与字面协议相同,满足 §1b 约束 1);
+#   t0 < t < t1 时 1 − μ(t) = (1 − μ_max)^{(t − t0)/(t1 − t0)},即持续软方向的 λ_eff = (1−μ)λ 在对数坐标下匀速下降
+#   (与 E4 的 λ 平滑下降同形);t ≥ t1 时 μ = μ_max。刚方向(σ² ≫ λ)的有效动量 μλ/(σ²+λ) ≈ 0,不振铃,
+#   这是它与 heavy-ball(第 96 项)的本质区别。依据:holistic/笔记/第97项.md。
+#   SPRING_RAMP = None(默认):μ 恒为 SPRING_MU,数值与之前逐位相同。由命令行 muramp=t0,t1,μ 设置(同时把 SPRING_MU 设为 μ_max)。
+SPRING_RAMP = None
+
+
+def spring_mu_at(it):
+    """第 97 项:第 it 轮实际使用的 SPRING μ;SPRING_RAMP = None 时就是 SPRING_MU。"""
+    if SPRING_RAMP is None:
+        return SPRING_MU
+    t0, t1, mu_max = SPRING_RAMP
+    if it <= t0:
+        return 0.0
+    if it >= t1:
+        return float(mu_max)
+    return 1.0 - (1.0 - float(mu_max)) ** ((it - t0) / (t1 - t0))
 # 第 95 项【工程演示,非论文协议】:参数更新步长截断(相当于 optax.chain(clip_by_global_norm, sgd(lr)))。
 #   SR 解出 x 之后,若 ‖x‖ > CLIP_REL·‖θ‖,把 x 整体按比例缩到 CLIP_REL·‖θ‖,再做 θ ← θ − lr·x。
 #   比较的量就是 [SR] 行一直打印的 ‖δ‖/‖θ‖(= ‖x‖/‖θ‖,未乘 lr),所以阈值可以直接对照历史 log:
@@ -491,7 +510,8 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
             O_solve, f_solve, shift = O_flat, f, lam
             if SPRING_MU > 0:
                 # 第 88 项 SPRING:右端加 λμ·x_{t−1}(见模块常量 SPRING_MU 的注释);左端矩阵与 CG 设置不变
-                spring_term = lam * SPRING_MU * ops.last_delta
+                mu_t = spring_mu_at(it)               # 第 97 项:按时间开启时为 μ(t),否则就是 SPRING_MU
+                spring_term = lam * mu_t * ops.last_delta
                 f_solve = f + spring_term
         else:
             raise ValueError(f"未知的 REG_MODE {REG_MODE!r},可选 {_REG_MODES}")
@@ -554,9 +574,10 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
           + (f" E_w={E_w:.10f}" if SR_WEIGHT != "p" else "")    # 等权时另记等权平均能量;默认输出不变
           + (f" 死方向={n_dead}" if REG_MODE == "rel" else "")    # 第 79 项:被排除的零方向个数
           + (f" mom={spring_mom:.2e} cos={spring_cos:+.3f}" if SPRING_MU > 0 else "")    # 第 88 项:SPRING 动量监控
+          + (f" μ(t)={mu_t:.4f}" if SPRING_RAMP is not None else "")   # 第 97 项:本轮实际 μ
           + (f" clip={clip_scale:.3e}" if CLIP_REL is not None else "")    # 第 95 项:步长缩放倍数(1 = 未截断)
           + (f" hb_gain={hb_gain:.2f} hb_cos={hb_cos:+.3f} ‖m‖/‖θ‖={base_ratio:.2e}"
-             if MOMENTUM_MU is not None else ""))   # 第 96 项:动量监控   # 第 95 项:步长缩放倍数(1 = 未截断)
+             if MOMENTUM_MU is not None else ""))   # 第 96 项:动量监控
 
     # ---- 8. 参数更新:θ ← θ − η·x(默认 NetKet 原样;第 95 项 clip 时 x 已按比例缩放)----
     model_new = nnx.merge(ops.graphdef, ops.unravel(vec - lr * delta_step))
