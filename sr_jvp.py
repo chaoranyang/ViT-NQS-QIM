@@ -151,6 +151,14 @@ SPRING_MU = 0.0
 #   的大步;后期 ‖x‖/‖θ‖ 远低于阈值,截断不生效,小 λ 的加速保留。只缩放步长、不改方向。
 #   CLIP_REL = None(默认):不截断,更新用的就是 delta 本身,数值与之前逐位相同。由命令行 clip=c 设置。
 CLIP_REL = None
+# 第 96 项【隐藏设置检验】:SR 之后接 heavy-ball 动量(= nk.optimizer.Momentum(lr, beta=μ) = optax.sgd(lr, momentum=μ))。
+#   optax 的实际写法(optax.trace):m ← μ·m + x(没有 1−μ),θ ← θ − lr·m;m 在开训前清零,跨轮保留(S 换构型不影响它,
+#   它是参数空间里的向量)。NetKet 3.22.3 的 Momentum 注释写的是 m' = βm + (1−β)G(不放大步长),与实现不符。
+#   物理作用:给参数加"惯性"。方向持续的分量累积到 x/(1−μ)(μ = 0.9 时 10 倍),来回翻转的分量相消。
+#   与第 88 项 SPRING 的区别:SPRING 只在 σ ≪ λ 的软方向保留惯性,heavy-ball 对刚方向也保留。
+#   若同时给 CLIP_REL,截断作用在 m 上(optax.chain(trace(μ), clip, scale(−lr)) 的顺序)。
+#   MOMENTUM_MU = None(默认):不进入新分支,数值与之前逐位相同。由命令行 hb=μ 设置。
+MOMENTUM_MU = None
 # 第 95 项【工程演示,非论文协议】:λ 在两轮之间对数线性地降到 factor 倍,之后保持(lamdrop=t0,t1,factor)。
 #   λ(t) = 线性调度 × g(t),g = 1(t ≤ t0),g = factor^{(t − t0)/(t1 − t0)}(t0 < t < t1),g = factor(t ≥ t1);lr 不变。
 #   物理作用:同第 72 项(第 150 轮起 λ×0.01)的"前期大 λ 护住、后期解锁",但用 50 轮平滑下降代替一步突降,
@@ -250,6 +258,8 @@ class SrOps:
 
         # 上一轮 CG 的解:CG_WARM_START = True 时作下一轮初值;冷启动时只用于存盘(npz 的 cg_last_delta)
         self.last_delta = np.zeros(self.P)
+        # 第 96 项 heavy-ball 动量向量 m(MOMENTUM_MU = None 时不使用)
+        self.hb_mom = np.zeros(self.P)
 
         # ---- 内层普通函数(静态闭包)----
         def _forward(vec, x):
@@ -497,6 +507,7 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
             spring_mom = float(np.linalg.norm(spring_term) / max(f_norm, 1e-30))
             spring_cos = float(np.dot(delta, ops.last_delta)
                                / max(np.linalg.norm(delta) * np.linalg.norm(ops.last_delta), 1e-300))
+        prev_delta = ops.last_delta               # 第 96 项监控用:上一轮 CG 的解(只读,不改数值)
         ops.last_delta = delta.copy()
 
     # ---- 7. 监控:只打印,不拦截(NetKet 无守卫)----
@@ -509,11 +520,20 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
 
     # ---- 7.5 第 95 项:步长截断(CLIP_REL = None 时 delta_step 就是 delta 本身,数值不变)----
     # 只缩放实际用于更新的步长;ops.last_delta、resid、打印的 ‖δ‖/‖θ‖ 仍是 CG 的原解,便于和历史 log 对照。
+    # 第 96 项:heavy-ball 动量(MOMENTUM_MU = None 时 base 就是 delta,base_ratio 就是 delta_ratio,数值不变)
+    base, base_ratio = delta, delta_ratio
+    if MOMENTUM_MU is not None:
+        ops.hb_mom = MOMENTUM_MU * ops.hb_mom + delta          # optax.trace:m ← μ m + x(无 1−μ)
+        base = ops.hb_mom
+        base_ratio = float(np.linalg.norm(base) / max(np.linalg.norm(vec), 1e-30))
+        hb_gain = float(np.linalg.norm(base) / max(np.linalg.norm(delta), 1e-300))   # ‖m‖/‖x‖:动量放大了多少倍
+        hb_cos = float(np.dot(delta, prev_delta)
+                       / max(np.linalg.norm(delta) * np.linalg.norm(prev_delta), 1e-300))   # 相邻两步 SR 方向夹角
     clip_scale = 1.0
-    delta_step = delta
-    if CLIP_REL is not None and np.isfinite(delta_ratio) and delta_ratio > CLIP_REL:
-        clip_scale = CLIP_REL / delta_ratio
-        delta_step = delta * clip_scale
+    delta_step = base
+    if CLIP_REL is not None and np.isfinite(base_ratio) and base_ratio > CLIP_REL:
+        clip_scale = CLIP_REL / base_ratio
+        delta_step = base * clip_scale
 
     warn = []
     if n_bad_eloc:
@@ -534,7 +554,9 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
           + (f" E_w={E_w:.10f}" if SR_WEIGHT != "p" else "")    # 等权时另记等权平均能量;默认输出不变
           + (f" 死方向={n_dead}" if REG_MODE == "rel" else "")    # 第 79 项:被排除的零方向个数
           + (f" mom={spring_mom:.2e} cos={spring_cos:+.3f}" if SPRING_MU > 0 else "")    # 第 88 项:SPRING 动量监控
-          + (f" clip={clip_scale:.3e}" if CLIP_REL is not None else ""))   # 第 95 项:步长缩放倍数(1 = 未截断)
+          + (f" clip={clip_scale:.3e}" if CLIP_REL is not None else "")    # 第 95 项:步长缩放倍数(1 = 未截断)
+          + (f" hb_gain={hb_gain:.2f} hb_cos={hb_cos:+.3f} ‖m‖/‖θ‖={base_ratio:.2e}"
+             if MOMENTUM_MU is not None else ""))   # 第 96 项:动量监控   # 第 95 项:步长缩放倍数(1 = 未截断)
 
     # ---- 8. 参数更新:θ ← θ − η·x(默认 NetKet 原样;第 95 项 clip 时 x 已按比例缩放)----
     model_new = nnx.merge(ops.graphdef, ops.unravel(vec - lr * delta_step))

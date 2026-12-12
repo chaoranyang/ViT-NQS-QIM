@@ -108,6 +108,10 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
     python main_training.py 0 400 1024 0 - - 0.01 clip=0.05
                                          【工程演示,非论文协议】(第 95 项):SR 解出的 x 若 ‖x‖/‖θ‖ > 0.05 则整体缩到 0.05
                                          再更新;[SR] 行多打印 clip(缩放倍数)。文件名加 "-clip0.05",npz 记 clip_rel(默认 −1)。
+    python main_training.py 0 500 1024 0 - - 1 in hb=0.9
+                                         (第 96 项):SR 之后接 heavy-ball 动量(= optax.sgd(lr, momentum=0.9)),
+                                         m ← 0.9m + x,θ ← θ − lr·m;[SR] 行多打印 hb_gain、hb_cos、‖m‖/‖θ‖。
+                                         文件名加 "-hb0.9",npz 记 hb_mu(默认 −1)。
     python main_training.py 0 400 1024 0 - - 1 in lamdrop=100,150,0.01
                                          【工程演示,非论文协议】(第 95 项):λ 在第 100–150 轮对数线性降到 0.01 倍后保持,lr 不变。
                                          文件名加 "-drop100-150x0.01",npz 记 lam_drop(默认 [−1, −1, −1])。
@@ -228,6 +232,14 @@ CLIP_REL = float(_CLIP_ARG) if _CLIP_ARG is not None else None
 if CLIP_REL is not None:
     assert CLIP_REL > 0.0, f"clip 须为正数,收到 {CLIP_REL}"
     _sr_mod.CLIP_REL = CLIP_REL
+# 第 96 项【隐藏设置检验】:hb=μ 时 SR 之后接 heavy-ball 动量(nk.optimizer.Momentum 默认 β = 0.9 = optax.sgd(momentum=μ)),
+# m ← μ m + x,θ ← θ − lr·m。不给时 MOMENTUM_MU = None,与之前逐位相同。读法与依据见 sr_jvp.MOMENTUM_MU 的注释。
+_HB_ARG = _INIT_OVER.pop("hb", None)
+MOMENTUM_MU = float(_HB_ARG) if _HB_ARG is not None else None
+if MOMENTUM_MU is not None:
+    assert 0.0 < MOMENTUM_MU < 1.0, f"hb 须在 (0, 1) 内,收到 {MOMENTUM_MU}"
+    assert SPRING_MU == 0.0, "hb 不与 mu(SPRING)同给"
+    _sr_mod.MOMENTUM_MU = MOMENTUM_MU
 _DROP_ARG = _INIT_OVER.pop("lamdrop", None)
 LAM_DROP = None
 if _DROP_ARG is not None:
@@ -557,6 +569,8 @@ def run_training():
         name_tag += f"-drop{LAM_DROP[0]}-{LAM_DROP[1]}x{LAM_DROP[2]:g}"   # 第 95 项(工程演示):λ 平滑降到 factor 倍
     if CLIP_REL is not None:
         name_tag += f"-clip{CLIP_REL:g}"      # 第 95 项(工程演示):步长截断 ‖x‖/‖θ‖ ≤ c
+    if MOMENTUM_MU is not None:
+        name_tag += f"-hb{MOMENTUM_MU:g}"     # 第 96 项:heavy-ball 动量 μ
     # readout:npz 的 E / rel_err 记哪个能量(scan_logs 读 rel_err)。in 模式记 E_S,E_θ 另存 E_theta。
     diag =SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag,
                            readout=("E_S" if ELOC_MODE == "in" else "E_theta"))
@@ -594,6 +608,9 @@ def run_training():
               f"持续方向 λ_eff → (1−μ)λ = {1 - _sr.SPRING_MU:g}λ)")
     if _sr.CLIP_REL is not None:   # 默认不打印,log 开头与之前一致
         print(f"[配置] 步长截断: ‖x‖/‖θ‖ > {_sr.CLIP_REL:g} 时整体缩到 {_sr.CLIP_REL:g}(第 95 项,工程演示,非论文协议)")
+    if _sr.MOMENTUM_MU is not None:   # 默认不打印,log 开头与之前一致
+        print(f"[配置] heavy-ball 动量: μ = {_sr.MOMENTUM_MU:g},m ← μm + x,θ ← θ − lr·m"
+              f"(第 96 项;= optax.sgd(lr, momentum=μ),持续方向步长 ×{1 / (1 - _sr.MOMENTUM_MU):g})")
     if _sr.LAM_DROP is not None:
         print(f"[配置] λ 平滑下降: 第 {_sr.LAM_DROP[0]}–{_sr.LAM_DROP[1]} 轮对数线性降到 {_sr.LAM_DROP[2]:g} 倍后保持"
               f"(第 95 项,工程演示,非论文协议)"
@@ -681,6 +698,7 @@ def run_training():
     # 正式训练重新开始:清空 CG 热启动(上一轮的解来自预训练的小子空间,不是正式训练的合理初值)
     # 关闭预训练时 last_delta 本来就是初始的零向量,这一行无副作用,保留
     ops.last_delta = np.zeros(ops.P)
+    ops.hb_mom = np.zeros(ops.P)               # 第 96 项:动量从正式训练第 0 轮起从零开始积累(默认路径不使用)
 
     # ---- 0.4 只读诊断:W_embed 快照(验证交接文档 38-40 第 3.4 节,不影响训练)----
     # npz 字段(随 diag 的定期存盘一起写):
@@ -736,6 +754,7 @@ def run_training():
             force_coef=FORCE_COEF,                      # 第 82 项:力向量系数(2.0 = 第 82 项之前的全部 run)
             spring_mu=SPRING_MU,                        # 第 88 项(工程演示):SPRING 动量 μ(0 = 普通 SR)
             clip_rel=CLIP_REL if CLIP_REL is not None else -1.0,   # 第 95 项(工程演示):步长截断阈值(−1 = 不截断)
+            hb_mu=MOMENTUM_MU if MOMENTUM_MU is not None else -1.0,   # 第 96 项:heavy-ball 动量 μ(−1 = 不用)
             lam_drop=np.asarray(LAM_DROP if LAM_DROP is not None else (-1, -1, -1.0), dtype=float),  # 第 95 项:(t0, t1, factor)
             s0_mode=S0_MODE, s0_m=S0_M)                 # 第 76 项:初始子空间构造(window 时 s0_m = -1)
 
