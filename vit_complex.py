@@ -104,11 +104,13 @@ LECUN_INIT = jax.nn.initializers.lecun_normal()
 #   ln = "reonly": 只归一化实部(第 74 项,最后的绝望讨论.md 第 2.8 节提议 2):
 #                  ŷ = (Re y − μ_r)/√(σ_r² + ε)·γ + β + i·Im y,虚部不减均值、不缩放、原样通过;
 #                  γ、β 与 complex 相同(复数,初值 1、0,创建顺序相同 ⇒ θ 向量布局与默认一致),ε = 1e-5
+#   ln_eps : 0(现状:ε 跟随 ln 写法,complex 为 1e-5) | 正数 = 所有 LayerNorm 的 ε 改成该值,γ/β 写法不变
+#            (第 99 项:Flax nn.LayerNorm 默认 ε = 1e-6 的单变量检验;规格对照 E 节"LN ε = 1e-6,γ/β 仍为复数")
 #   attn_bias : 0(现状) | 1(每个注意力头一个可学习的复数偏置矩阵 B (h, Np, Np),零初始化,
 #               加在 softmax 之前的分数上:s_ij → s_ij + B_ij。论文没有这一项,属于我们的偏离;
 #               第 70 项,交接文档 66- 第 6.2 节)
 INIT_CFG_DEFAULT = {"embed": "normal0.01", "ff": "normal0.01", "pos": 0.02, "ln": "complex", "final_ln": 0,
-                    "pos_spin": 0, "attn_bias": 0}
+                    "pos_spin": 0, "attn_bias": 0, "ln_eps": 0.0}
 INIT_CFG = dict(INIT_CFG_DEFAULT)
 _KERNEL_INITS = {"normal0.01": LINEAR_INIT, "lecun": LECUN_INIT}
 _LN_MODES = ("complex", "flax", "reim", "reimh", "white", "reonly")
@@ -134,6 +136,9 @@ def set_init_cfg(**kw):
         elif key == "attn_bias":
             val = int(val)
             assert val in (0, 1), f"attn_bias 只能是 0 或 1,收到 {val}"
+        elif key == "ln_eps":
+            val = float(val)                    # 0 = 跟随 ln 写法的默认 ε
+            assert val >= 0.0, f"ln_eps 不能为负,收到 {val}"
         INIT_CFG[key] = val
     return dict(INIT_CFG)
 
@@ -178,6 +183,8 @@ def init_cfg_tag(cfg=None):
         tag += "-iPosSpin"
     if int(cfg["attn_bias"]) != INIT_CFG_DEFAULT["attn_bias"]:
         tag += "-iAttnB"
+    if float(cfg.get("ln_eps", 0.0)) != INIT_CFG_DEFAULT["ln_eps"]:
+        tag += f"-iLnEps{float(cfg['ln_eps']):g}"
     return tag
 
 
@@ -200,6 +207,7 @@ def init_cfg_from_npz(d):
     out["final_ln"] = int(out["final_ln"])      # 第 65 项之前的文件没有该键,取默认 0
     out["pos_spin"] = int(out["pos_spin"])      # 第 66 项之前的文件没有该键,取默认 0
     out["attn_bias"] = int(out["attn_bias"])    # 第 70 项之前的文件没有该键,取默认 0
+    out["ln_eps"] = float(out["ln_eps"])        # 第 99 项之前的文件没有该键,取默认 0(ε 跟随 ln 写法)
     return out
 
 
@@ -303,6 +311,10 @@ class ComplexLayerNorm(nnx.Module):
             self.beta_re = nnx.Param(jnp.zeros(d))
             self.beta_im = nnx.Param(jnp.zeros(d))
             self.eps = 1e-5
+        # 第 99 项:ln_eps > 0 时覆盖上面按写法定的 ε(γ/β 写法、参数布局不变 ⇒ θ 向量与默认逐位对得上)。
+        # 作用:LN 增益 1/√(σ² + ε) 在输入方差 σ² 接近 ε 时被 ε 封顶;ε 越小,embed/pos 方向的刚度能长得越大。
+        if float(INIT_CFG["ln_eps"]) > 0.0:
+            self.eps = float(INIT_CFG["ln_eps"])
 
     def __call__(self, y):
         if self.mode in ("reim", "reimh"):
