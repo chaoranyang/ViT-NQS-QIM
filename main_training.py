@@ -59,6 +59,10 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
                                          12-10 起 "in" 可与可变 S 同用(无 leak 读法的复现检验),不必冻结:
     python main_training.py 0 1000 1024 0 - - 1 in gauge=G1
                                          第 5–7 个参数写 "- - 1" 占位(不冻结、λ 不缩放),S 照常扩展 / 截断。
+    python main_training.py 0 600 1024 0 - - 1 grad
+                                         第 8 个参数 "grad"(第 103 项,读法 C):力 = 含 leak 的 E_θ 的精确梯度
+                                         (对 S 外邻居振幅也求导,一次 vjp);读数仍为 E_θ。文件名加 "-egrad";
+                                         [SR] 行多打印 dC = ‖f_C − f_A‖/‖f_A‖、cosC;每 50 轮打印 [C自检]。
     python main_training.py 0 1000 1024 0 - - 0.01
                                          第 5、6 个参数写 "-" = 不冻结(正常协议,S 可变),只用第 7 个参数缩放 λ
                                          (第 54 项),文件名加 "-lam0.01"。
@@ -159,7 +163,7 @@ from ham_NO import get_conn as _get_conn_raw      # 邻居查询(扩展/补邻�
 #from ham_NO import H_act_on
 from functools import lru_cache
 from vit_complex import ViTNQS                    # 复数版 ViT
-from sr_jvp import sr_update, SrOps, make_value_fn   # 复数 SR 更新;make_value_fn 为第 102 项线搜索用
+from sr_jvp import sr_update, SrOps, make_value_fn, make_vjp_fn   # 复数 SR 更新;make_value_fn 为第 102 项线搜索用;make_vjp_fn 为第 103 项读法 C 用
 from func_timer import Timers
 from diag_split import SplitDiagnostics, EU_EVERY # 误差分解诊断(只读);EU_EVERY 也用作 W_embed 快照间隔
 from pre_training import pre_train, NS_PRE, N_PRE  # 预训练(小 NS 上的子空间扩展 + SR)
@@ -334,7 +338,8 @@ if LAM_SCALE != 1.0:
 # 要在论文的扩展 + 截断协议下原样检验它。第 34 项(旧初始化)S 可变时塌缩的前兆:N_eff → 1、spread(S) 逐轮上升、
 # 补邻数与换入数暴涨;这些在 [SR] 行与主循环行照常打印,含 leak 的 E_loc、T₃、E_U 作为旁观量照算。
 ELOC_MODE = sys.argv[8] if len(sys.argv) > 8 else "full"
-assert ELOC_MODE in ("full", "in"), f"第 8 个参数只能是 full 或 in,收到 {ELOC_MODE!r}"
+# 第 103 项:"grad" = 力换成含 leak 的 E_θ 的精确梯度(读法 C),读数仍为 E_θ,文件名加 "-egrad"。
+assert ELOC_MODE in ("full", "in", "grad"), f"第 8 个参数只能是 full、in 或 grad,收到 {ELOC_MODE!r}"
 # 从快照续训但 S 照常扩展 / 截断(第 55 项):命令行第 9 个参数 "free"。
 # 冻结模式原本把"载入快照"与"不截断"绑在一起;"free" 只保留前者,用于从训练过的 θ_t 出发检验
 # 正常协议下的某个改动(如 λ × 0.01 从第 0 轮起会早期发散,第 54 项)。不给或 "frozen" 时行为不变。
@@ -480,8 +485,14 @@ def subspace_iteration(model, S, NS_t, it, ops, timers, tag="iter", freeze=False
         value_fn = make_value_fn(ops, bits_se_pad, N_se, bits_e if n_extra else None, n_extra,
                                  S_next, Se_idx2)
 
+    # 第 103 项:读法 C 需要对 S ∪ R 的前向做 vjp,复用本轮已编码的 Se 图片与补邻图片(下标与 Se_idx2 一致)。
+    # 不是 grad 时传 None,sr_update 不进入新分支。
+    vjp_fn = None
+    if ELOC_MODE == "grad":
+        vjp_fn = make_vjp_fn(ops, bits_se_pad, N_se, bits_e if n_extra else None, n_extra)
+
     model, E, info = sr_update(model, S_next, Se_idx2, x_Snext, logpsi_all,
-                               it, timers=timers, ops=ops, value_fn=value_fn)
+                               it, timers=timers, ops=ops, value_fn=value_fn, vjp_fn=vjp_fn)
 
     # ---- (6b) 只读诊断:本轮 S_next 中各像素列是否被点亮、点亮构型的概率质量(不影响训练)----
     # lit_mask[n, j] = 第 n 个构型的 4 行中第 j 列是否有 1;p_S 为 S_next 上归一化的 |ψ|²(SR 用的同一组权重)
@@ -579,6 +590,8 @@ def run_training():
         name_tag += f"-lam{LAM_SCALE:g}"      # 如 "-frz300-lam0.01",与论文调度的结果区分
     if ELOC_MODE == "in":
         name_tag += "-ein"                    # 如 "-frz300-lam0.01-ein":力向量只用 S 内局部能量
+    elif ELOC_MODE == "grad":
+        name_tag += "-egrad"                  # 第 103 项:力 = 含 leak 的 E_θ 的精确梯度(读法 C)
     name_tag += _vc.init_cfg_tag()            # 非默认读法(第 56 项),如 "-iEmbLecun";默认时为空
     if SCHED_MODE != "linear":
         name_tag += {"geo_lam": "-schedGeoLam", "geo": "-schedGeo"}[SCHED_MODE]   # 第 58 项:调度读法
@@ -642,7 +655,7 @@ def run_training():
                "rel": "S + λ·diag(S)(纯相对正则,引文 [10] 原式,第 79 项)"}[_sr.REG_MODE]
     print(f"[配置] SR:      正则 {reg_str};CG {'热启动' if _sr.CG_WARM_START else '冷启动 x0=0'};"
           f"λ 缩放 LAM_SCALE = {_sr.LAM_SCALE:g}{'(论文调度)' if _sr.LAM_SCALE == 1.0 else '(诊断,偏离论文)'};"
-          f"力向量 E_loc = {_sr.ELOC_MODE}{'(含 leak,论文写法)' if _sr.ELOC_MODE == 'full' else '(只用 S 内 = 无 leak,E_S 严格梯度;读数 E / rel 为 E_S)'};"
+          f"力向量 E_loc = {_sr.ELOC_MODE}{ {'full': '(含 leak,论文写法)', 'grad': '(第 103 项读法 C:含 leak 的 E_θ 的精确梯度,含 S 外邻居振幅的导数;读数 E_θ)'}.get(_sr.ELOC_MODE, '(只用 S 内 = 无 leak,E_S 严格梯度;读数 E / rel 为 E_S)')};"
           f"求和权重 {_sr.SR_WEIGHT}{'(P_θ 加权,论文 Eq. S6–S7)' if _sr.SR_WEIGHT == 'p' else '(S 上等权,读法检验,偏离论文文字)'}")
     print(f"[配置] 力向量:  系数 FORCE_COEF = {_sr.FORCE_COEF:g}"
           + ("(默认,NetKet ≥ 3.12 写法)" if _sr.FORCE_COEF == 2.0

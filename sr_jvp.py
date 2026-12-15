@@ -258,7 +258,12 @@ def schedule(it):
 # 所以力、QGT、截断逐位相同;区别只是这里仍补邻并算含 leak 的 E_loc,作旁观诊断(T₃、E_U)。
 # E_θ、T₁/T₂/T₃ 等诊断量照旧计算,只有力向量 f 改变;本函数返回的 E 仍是 E_θ,
 # 读数换成 E_S 由 main_training.py / diag_split.py 完成。由 main_training.py 的命令行第 8 个参数设置。
+#   "grad" = 第 103 项(读法 C):力 = 含 leak 的 E_θ 的精确梯度 ∂E_θ/∂θ(对论文第 3 页 "minimizing E_θ" 照字面求导;
+#            NetKet use_covariance=False 的结果)。与 "full"(S7 字面 = A)的差别只在 leak 项:
+#            E_θ 的分子含 ψ_S* H_SR ψ_R,C 对 S 外邻居 R 的振幅也求导(要用 R 上的 ∂logψ),A 不求。
+#            无 leak 时三种写法相同。读数仍为 E_θ。推导与离线检验见 holistic/笔记/读法C离线.md、第103项.md。
 ELOC_MODE = "full"
+VJP_CH = 1024     # "grad" 时对前向做 vjp 的固定块行数(固定形状 ⇒ 只编译一次)
 # SR 求和权重(第 73 项读法检验;交接文档 66- 第 7.8 节、最后的绝望讨论.md 第 2.10 节):
 #   "p"       (默认,论文补充材料 Eq. S6–S7):S 矩阵、力向量都按 P_θ(s) = |ψ|²/Σ_S|ψ|² 加权,
 #             相当于 NetKet FullSumState 把求和域限制在 S 上;
@@ -332,6 +337,17 @@ class SrOps:
             # 当前 JAX(0.11.0)的 cg 返回的 info 恒为 None(占位),不报告收敛状态;判断 CG 质量要看 resid
             return delta, info
         self.cg_solve = jax.jit(_cg_solve)
+
+        # 第 103 项(ELOC_MODE = "grad"):对一块构型的前向 [Re logψ, Im logψ] 做 vjp,
+        # 返回 Σ_j [ga_j ∂Re logψ_j/∂vec + gb_j ∂Im logψ_j/∂vec](长度 P)。
+        # 数值作用:一次反向传播就得到"某个标量对 logψ 的梯度"传回参数,不必物化 S 外邻居的雅可比。
+        def _vjp_chunk(vec, x, ga, gb):
+            def _fwd_split(v):
+                y = _forward(v, x)
+                return jnp.real(y), jnp.imag(y)
+            _, pull = jax.vjp(_fwd_split, vec)
+            return pull((ga, gb))[0]
+        self.vjp_chunk = jax.jit(_vjp_chunk)
 
 
 # ====================================================================
@@ -449,7 +465,89 @@ def make_value_fn(ops, bits_se_pad, N_se, bits_e_pad, n_extra, S, Se_idx):
     return value_fn
 
 
-def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None, value_fn=None):
+# ====================================================================
+# 第 103 项:读法 C(ELOC_MODE = "grad")——含 leak 的 E_θ 的精确梯度
+# ====================================================================
+def eloc_terms(S, Se_idx):
+    """
+    H 作用在 S 上的全部非零项,与 compute_eloc_split 同一循环:
+        E_loc(S[a]) = Σ_k coef_k · ψ(col_k) / ψ(S[a]),row_k = a(S 中位置),col_k = logψ 数组下标(可在 S 外)。
+    返回 (rows, cols, coefs, ins);ins_k = 1 表示 col_k 也在 S 内(自检时只取这些项 = E_S)。
+    """
+    S_pos = {s: a for a, s in enumerate(S)}
+    rows, cols, coefs, ins = [], [], [], []
+    for a, s in enumerate(S):
+        for sp, coeff in H_act_on(s).items():       # 矩阵元为实数且对称,与 compute_eloc_split 相同
+            rows.append(a)
+            cols.append(Se_idx[sp])
+            coefs.append(coeff)
+            ins.append(sp in S_pos)
+    return (np.asarray(rows), np.asarray(cols), np.asarray(coefs, dtype=np.float64),
+            np.asarray(ins, dtype=bool))
+
+
+def etheta_grad_ab(logpsi_all, S_rows, terms, in_only=False):
+    """
+    E_θ 对每个构型 logψ_j = a_j + i b_j 的解析梯度(推导见 holistic/笔记/第103项.md §1;
+    holistic/脚本/C梯度玩具检验.py 与 jax.grad 对过,相对差 3e-16)。
+        t_k = coef_k · ψ*(S[row_k]) ψ(col_k) / Z_S,  Z_S = Σ_{s∈S}|ψ_s|²,  E_θ = Re Σ_k t_k
+        ∂E_θ/∂a_j = Re[Σ_{row=j} t_k + Σ_{col=j} t_k] − 2 p_j E_θ [j∈S]
+        ∂E_θ/∂b_j = Im Σ_{row=j} t_k − Im Σ_{col=j} t_k
+    in_only=True 时只用 col ∈ S 的项,得到 E_S 的梯度(自检:必须等于 "in" 模式的 f_in)。
+    logψ 已整体平移(主循环的 shift_c):E_θ 对整体平移严格不变,梯度不受影响。
+    用 numpy bincount 而不是 jax.grad:每轮项数在变,jax.grad 会每轮重新编译。
+    返回 (ga, gb, E_t),ga / gb 与 logpsi_all 同长;E_t 为同一组项算出的能量(与 sr_update 的 E 在舍入内相同)。
+    """
+    rows, cols, coefs, ins = terms
+    if in_only:
+        rows, cols, coefs = rows[ins], cols[ins], coefs[ins]
+    l = np.asarray(logpsi_all, dtype=np.complex128)
+    N = l.size
+    S_rows = np.asarray(S_rows)
+    w = np.exp(2.0 * np.real(l[S_rows]))
+    Z = w.sum()
+    rowg = S_rows[rows]                                  # 行在 logψ 数组中的下标
+    t = coefs * np.exp(np.conj(l[rowg]) + l[cols]) / Z   # (K,) 复数
+    E_t = float(np.real(t.sum()))
+    def _acc(idx):
+        return (np.bincount(idx, weights=t.real, minlength=N)
+                + 1j * np.bincount(idx, weights=t.imag, minlength=N))
+    s_row, s_col = _acc(rowg), _acc(cols)
+    p_full = np.zeros(N)
+    p_full[S_rows] = w / Z
+    ga = np.real(s_row + s_col) - 2.0 * p_full * E_t
+    gb = np.imag(s_row) - np.imag(s_col)
+    return ga, gb, E_t
+
+
+def make_vjp_fn(ops, bits_se_pad, N_se, bits_e_pad, n_extra):
+    """
+    第 103 项:构造 vjp_fn(vec, ga, gb) = Σ_j [ga_j ∂a_j/∂vec + gb_j ∂b_j/∂vec],
+    j 跑遍主循环的 logpsi_all(Se 段前 N_se 行 + 补邻段前 n_extra 行,与 Se_idx2 下标一致)。
+    按 VJP_CH 行分块、末块补零行(补零行余切为 0,不贡献),块形状固定 ⇒ vjp 只编译一次。
+    """
+    parts = [np.asarray(bits_se_pad[:N_se])]
+    if n_extra:
+        parts.append(np.asarray(bits_e_pad[:n_extra]))
+    x_all = np.concatenate(parts, axis=0)
+    N = x_all.shape[0]
+
+    def vjp_fn(vec, ga, gb):
+        assert ga.shape[0] == N and gb.shape[0] == N
+        g = np.zeros(int(vec.shape[0]))
+        for s0 in range(0, N, VJP_CH):
+            n = min(VJP_CH, N - s0)
+            xc = np.zeros((VJP_CH,) + x_all.shape[1:], dtype=x_all.dtype)
+            xc[:n] = x_all[s0:s0 + n]
+            gac = np.zeros(VJP_CH); gac[:n] = ga[s0:s0 + n]
+            gbc = np.zeros(VJP_CH); gbc[:n] = gb[s0:s0 + n]
+            g += np.asarray(ops.vjp_chunk(vec, jnp.asarray(xc), jnp.asarray(gac), jnp.asarray(gbc)))
+        return g
+
+    return vjp_fn
+
+
+def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None, value_fn=None, vjp_fn=None):
     """
     执行一步 SR 参数更新(NetKet 忠实路径:物化 O + 稠密 CG + 更新,无守卫)。
 
@@ -546,7 +644,36 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None, value
             z = E_loc - E
         y = np.concatenate([np.sqrt(w) * np.real(z), np.sqrt(w) * np.imag(z)])
         f = FORCE_COEF * (O_flat.T @ y)           # (P,);系数见模块常量 FORCE_COEF(默认 2.0,第 82 项可改 1.0)
-        f_norm = float(np.linalg.norm(f))         # 力向量范数:健康收敛时持续下降
+
+    # ---- 4b. 第 103 项(ELOC_MODE = "grad"):力换成含 leak 的 E_θ 的精确梯度 f_C ----
+    # 上面算出的 f 就是 A(= "full"),留作监控;f_C 与 A 的差只来自 leak 项对 S 外邻居振幅的导数。
+    # f_C 可以落在 S 的雅可比行空间之外(f_⊥),CG 照常解 (S + λI)x = f_C,f_⊥ 部分只被 λ 阻尼(x_⊥ = f_⊥/λ)。
+    gradC_chk = None
+    if ELOC_MODE == "grad":
+        assert vjp_fn is not None, "ELOC_MODE = grad 需要 vjp_fn,见 make_vjp_fn"
+        assert SR_WEIGHT == "p" and FORCE_COEF == 2.0, "grad 只与 sr_w=p、FORCE_COEF = 2(梯度约定)合用"
+        with timers.scope("gradC"):
+            S_rows = np.asarray([Se_idx[s] for s in S])
+            terms = eloc_terms(S, Se_idx)
+            ga, gb, E_t = etheta_grad_ab(logpsi_se, S_rows, terms)
+            f_C = vjp_fn(vec, ga, gb)
+            f_A = f
+            nA = max(float(np.linalg.norm(f_A)), 1e-300)
+            dC = float(np.linalg.norm(f_C - f_A)) / nA
+            cosC = float(np.dot(f_A, f_C) / max(nA * float(np.linalg.norm(f_C)), 1e-300))
+            if it % 50 == 0:
+                # 自检:同一路径对 E_S 求梯度,必须等于 "in" 模式的 f_in = 2 O_flatᵀ y_in(第 34/52 项验证过的写法);
+                # 同时核对解析式的 E_t 与 sr_update 的 E。两者都在舍入内才说明 f_C 的实现与系数约定正确。
+                ga_s, gb_s, ES_t = etheta_grad_ab(logpsi_se, S_rows, terms, in_only=True)
+                g_S = vjp_fn(vec, ga_s, gb_s)
+                z_in = E_loc_in - E_S
+                y_in = np.concatenate([np.sqrt(w) * np.real(z_in), np.sqrt(w) * np.imag(z_in)])
+                f_in = FORCE_COEF * (O_flat.T @ y_in)
+                gradC_chk = (float(np.linalg.norm(g_S - f_in) / max(np.linalg.norm(f_in), 1e-300)),
+                             abs(E_t - E), abs(ES_t - E_S))
+            f = f_C
+
+    f_norm = float(np.linalg.norm(f))             # 力向量范数:健康收敛时持续下降
 
     # ---- 5. 学习率与对角位移调度(论文:10⁻¹ → 10⁻³ 与 10⁻¹ → 5×10⁻⁵;插值方式见 SCHED_MODE,默认线性)----
     lr, lam = schedule(it)
@@ -671,7 +798,11 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None, value
           + (f" hb_gain={hb_gain:.2f} hb_cos={hb_cos:+.3f} ‖m‖/‖θ‖={base_ratio:.2e}"
              if MOMENTUM_MU is not None else "")   # 第 96 项:动量监控
           + (f" ls_η={ls_eta:.3e} ls_n={ls_ntry}{'' if ls_acc else '✗'} ls_dE={ls_dE:+.2e}"
-             if LS_STEPS is not None else ""))   # 第 102 项:接受的 η、试了几次(✗ = 试满未满足)、E_new − E₀
+             if LS_STEPS is not None else "")    # 第 102 项:接受的 η、试了几次(✗ = 试满未满足)、E_new − E₀
+          + (f" dC={dC:.3e} cosC={cosC:+.5f}" if ELOC_MODE == "grad" else ""))   # 第 103 项:‖f_C − f_A‖/‖f_A‖ 与夹角
+    if gradC_chk is not None:
+        print(f"          [C自检] ‖∂E_S − f_in‖/‖f_in‖ = {gradC_chk[0]:.1e};|E_t − E| = {gradC_chk[1]:.1e};"
+              f"|E_S,t − E_S| = {gradC_chk[2]:.1e}")
 
     # ---- 8. 参数更新:θ ← θ − η·x(默认 NetKet 原样;第 95 项 clip 时 x 已按比例缩放)----
     if LS_STEPS is None:
@@ -697,7 +828,9 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None, value
         "n_bad_delta": n_bad_delta,
         "mass_S": mass_S,          # 诊断:子空间覆盖度
         "var_eloc": var_eloc,      # 诊断:波函数质量(精确 GS 处 → 0)
-        "f_norm": f_norm,          # 诊断:优化是否还在推进
+        "f_norm": f_norm,          # 诊断:优化是否还在推进(grad 时为 ‖f_C‖)
+        "dC": dC if ELOC_MODE == "grad" else float("nan"),       # 第 103 项:‖f_C − f_A‖/‖f_A‖
+        "cosC": cosC if ELOC_MODE == "grad" else float("nan"),   # 第 103 项:f_C 与 f_A 夹角余弦
         "E_w": E_w,                # SR 权重下的能量(默认 = E;等权时 = Re mean_S E_loc)
         "cg_info": cg_info,        # 当前恒为 -1(cg 的 info 为 None),不反映收敛,见 resid
         # —— 能量分拆诊断量(全部对应本轮更新前的 θ 与本轮的 S,与 E 同一对)——
