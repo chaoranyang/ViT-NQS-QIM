@@ -184,6 +184,25 @@ MOMENTUM_MU = None
 #   避免二次模型在刚解锁的软方向上一步越出可信域(第 72 项的 10–30 倍冲高)。
 #   LAM_DROP = None(默认):不进入新分支,数值与之前逐位相同。只与 SCHED_MODE = "linear" 且不用 LAM_T / LAM_B 时合用。
 LAM_DROP = None
+# 第 102 项【隐藏设置检验】:SR 之后接 optax 的回退式线搜索(Armijo backtracking)。
+#   作者可能的写法:optax.chain(optax.sgd(lr), optax.scale_by_backtracking_linesearch(max_backtracking_steps=K)),
+#   update(x, state, params, value=E, grad=x, value_fn=当前 S 上的能量)。optax 0.2.0(2024-03-06)起就有,论文 v1 为 2024-08-23。
+#   下面逐式照抄作者那个时期的 optax 0.2.2 / 0.2.3 源码(两版逻辑相同,默认值也照抄):
+#     u = −lr·x(sgd 的输出);slope = ⟨u, x⟩ = −lr‖x‖²(参数向量是实数);
+#     起始猜测 η = min(LS_INCREASE · 上一轮接受的 η, LS_MAX_LR),init 时上一轮 η = 1;
+#     第 k 次(k = 0…K):k > 0 时 η ← LS_DECREASE·η;E_new = value_fn(θ + η·u);
+#     violation = E_new − E₀ − η·LS_SLOPE_RTOL·slope(NaN 记 inf),≤ 0 即接受;
+#     K + 1 次都不满足时照样用最后一个 η(optax 不拒绝这一步)。θ ← θ + η·u。
+#   物理作用:只有"这一步让当前 S 上的能量升高"时才缩短步长。前期能量一路下降,几乎不触发;
+#   T_λ 末端 λ 骤降时,软方向主导的一步在固定 S 上能量就升 33 倍(悬崖步长扫描 case A),于是被缩短。
+#   缩短之后每轮按 LS_INCREASE 倍恢复,相当于由能量自己决定的截断,不用事先选阈值。
+#   E₀ 与读数同一口径:ELOC_MODE = "full" 用 E_θ,"in" 用 E_S。S 在线搜索期间固定(value_fn 只看当前 S)。
+#   LS_STEPS = None(默认):不进入新分支,数值与之前逐位相同。由命令行 ls=K 设置。
+LS_STEPS = None
+LS_DECREASE = 0.8       # optax decrease_factor
+LS_INCREASE = 1.5       # optax increase_factor
+LS_MAX_LR = 1.0         # optax max_learning_rate(η ≤ 1:实际步长不超过论文写的 lr(t))
+LS_SLOPE_RTOL = 1e-4    # optax slope_rtol(atol = rtol = 0)
 
 
 def lam_drop_factor(it):
@@ -279,6 +298,8 @@ class SrOps:
         self.last_delta = np.zeros(self.P)
         # 第 96 项 heavy-ball 动量向量 m(MOMENTUM_MU = None 时不使用)
         self.hb_mom = np.zeros(self.P)
+        # 第 102 项线搜索的状态:上一轮接受的 η(= optax init_fn 的 learning_rate = 1.0;LS_STEPS = None 时不使用)
+        self.ls_eta = 1.0
 
         # ---- 内层普通函数(静态闭包)----
         def _forward(vec, x):
@@ -371,7 +392,64 @@ def compute_eloc(S, Se_idx, logpsi_se):
 # ====================================================================
 # 第 3 部分:SR 更新主函数
 # ====================================================================
-def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
+def backtracking_linesearch(value_fn, vec, u, slope, E0, eta_prev):
+    """
+    第 102 项:optax 0.2.2 scale_by_backtracking_linesearch 的逐式翻版(默认参数见 LS_* 常量)。
+      起始 η = min(LS_INCREASE·eta_prev, LS_MAX_LR);第 k 次(k = 0…LS_STEPS)k > 0 时 η ← LS_DECREASE·η;
+      violation = value_fn(vec + η·u) − E0 − η·LS_SLOPE_RTOL·slope(NaN 记 inf),≤ 0 即接受;
+      试满 LS_STEPS + 1 次仍不满足时照样返回最后一个 η(optax 不拒绝这一步)。
+    返回 (η, 试步次数, 是否接受, 最后一次的 value)。
+    """
+    eta = min(LS_INCREASE * eta_prev, LS_MAX_LR)
+    accepted, E_new, ntry = False, float("nan"), 0
+    for k in range(LS_STEPS + 1):
+        if k > 0:
+            eta = LS_DECREASE * eta
+        E_new = float(value_fn(vec + eta * u))
+        ntry = k + 1
+        violation = E_new - E0 - eta * LS_SLOPE_RTOL * slope
+        if not np.isfinite(violation):
+            violation = np.inf                        # optax:NaN 记为违反
+        if violation <= 0.0:
+            accepted = True
+            break
+    return eta, ntry, accepted, E_new
+
+
+def make_value_fn(ops, bits_se_pad, N_se, bits_e_pad, n_extra, S, Se_idx):
+    """
+    第 102 项:构造线搜索用的 value_fn(vec) = 参数为 vec 时、固定子空间 S 上的能量(与读数同一口径)。
+
+    逐步照抄主循环 subspace_iteration 第 (3)–(5) 步和 sr_update 第 1–2 步的算法,只把参数换成 vec:
+      - Se 段(bits_se_pad,前 N_se 行有效)与补邻段(bits_e_pad,前 n_extra 行有效)用同一组参数前向,
+        形状与主循环相同(都 pad 到 256 的倍数),不会触发重新编译;
+      - 两段共用同一个平移常数(Se 段实部最大值),否则 ψ(s′)/ψ(s) 错位;
+      - E_loc 用 compute_eloc_split(S, Se_idx, ·) 在 S 上精确求和;p 为 S 上归一化的 |ψ|²。
+    返回 E_θ(ELOC_MODE = "full")或 E_S(ELOC_MODE = "in")。vec = 本轮参数时与 sr_update 的 E₀ 逐位相同。
+    """
+    S_rows = [Se_idx[s] for s in S]
+
+    def value_fn(vec):
+        logpsi_raw = ops.forward(jnp.asarray(vec), jnp.asarray(bits_se_pad))[:N_se]
+        shift_c = jnp.max(jnp.real(logpsi_raw))
+        logpsi_se = logpsi_raw - shift_c
+        if n_extra:
+            lp_e = np.asarray(ops.forward(jnp.asarray(vec), jnp.asarray(bits_e_pad))[:n_extra]) - shift_c
+            logpsi_all = np.concatenate([np.asarray(logpsi_se), lp_e])
+        else:
+            logpsi_all = np.asarray(logpsi_se)
+        E_loc, E_loc_in, _ = compute_eloc_split(S, Se_idx, logpsi_all)
+        logpsi_S = np.asarray(logpsi_all, dtype=np.complex128)[S_rows]
+        psi2 = np.exp(2.0 * np.real(logpsi_S))
+        p = psi2 / psi2.sum()
+        if ELOC_MODE == "in":
+            return float(np.real(np.sum(p * E_loc_in)))
+        return float(np.real(np.sum(p * E_loc)))
+
+    return value_fn
+
+
+def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None, value_fn=None):
     """
     执行一步 SR 参数更新(NetKet 忠实路径:物化 O + 稠密 CG + 更新,无守卫)。
 
@@ -555,6 +633,20 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
         clip_scale = CLIP_REL / base_ratio
         delta_step = base * clip_scale
 
+    # ---- 7.6 第 102 项:optax 回退式线搜索(LS_STEPS = None 时不进入,第 8 步与之前逐位相同)----
+    ls_eta, ls_ntry, ls_acc, ls_dE = 1.0, 0, True, float("nan")
+    if LS_STEPS is not None:
+        assert value_fn is not None, "LS_STEPS 需要 value_fn(当前 S 上的能量),见 make_value_fn"
+        assert (CLIP_REL is None and MOMENTUM_MU is None and SPRING_MU == 0 and REG_MODE == "shift"), \
+            "线搜索只与普通 SR(reg=shift,无 clip / hb / mu)合用"
+        u = -lr * delta_step                          # optax.sgd 的输出
+        E0 = E_S if ELOC_MODE == "in" else E          # 与读数同一口径(value_fn 在本轮参数处逐位等于它)
+        slope = float(np.dot(u, delta_step))          # optax 0.2.2:tree_vdot(updates, grad),grad = x
+        with timers.scope("linesearch"):
+            ls_eta, ls_ntry, ls_acc, E_new = backtracking_linesearch(value_fn, vec, u, slope, E0, ops.ls_eta)
+        ops.ls_eta = ls_eta                           # optax 不拒绝:不满足时也用最后一个 η
+        ls_dE = E_new - E0
+
     warn = []
     if n_bad_eloc:
         warn.append(f"E_loc非有限×{n_bad_eloc}")
@@ -577,10 +669,16 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
           + (f" μ(t)={mu_t:.4f}" if SPRING_RAMP is not None else "")   # 第 97 项:本轮实际 μ
           + (f" clip={clip_scale:.3e}" if CLIP_REL is not None else "")    # 第 95 项:步长缩放倍数(1 = 未截断)
           + (f" hb_gain={hb_gain:.2f} hb_cos={hb_cos:+.3f} ‖m‖/‖θ‖={base_ratio:.2e}"
-             if MOMENTUM_MU is not None else ""))   # 第 96 项:动量监控
+             if MOMENTUM_MU is not None else "")   # 第 96 项:动量监控
+          + (f" ls_η={ls_eta:.3e} ls_n={ls_ntry}{'' if ls_acc else '✗'} ls_dE={ls_dE:+.2e}"
+             if LS_STEPS is not None else ""))   # 第 102 项:接受的 η、试了几次(✗ = 试满未满足)、E_new − E₀
 
     # ---- 8. 参数更新:θ ← θ − η·x(默认 NetKet 原样;第 95 项 clip 时 x 已按比例缩放)----
-    model_new = nnx.merge(ops.graphdef, ops.unravel(vec - lr * delta_step))
+    if LS_STEPS is None:
+        model_new = nnx.merge(ops.graphdef, ops.unravel(vec - lr * delta_step))
+    else:
+        # 第 102 项:θ ← θ + η·u,u = −lr·x(optax.apply_updates(params, η·u))
+        model_new = nnx.merge(ops.graphdef, ops.unravel(vec + ls_eta * u))
 
     info = {
         "E": E,
@@ -590,6 +688,10 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None):
         "max_eloc": max_eloc,
         "delta_ratio": delta_ratio,
         "clip_scale": clip_scale,  # 第 95 项:步长缩放倍数(默认恒为 1.0)
+        "ls_eta": ls_eta,          # 第 102 项:线搜索接受的 η(默认恒为 1.0)
+        "ls_ntry": ls_ntry,        # 第 102 项:试了几次(默认 0 = 未开线搜索)
+        "ls_acc": ls_acc,          # 第 102 项:是否满足 Armijo 判据(试满未满足为 False)
+        "ls_dE": ls_dE,            # 第 102 项:最后一次试步的 E_new − E₀(默认 nan)
         "resid": resid,
         "n_bad_eloc": n_bad_eloc,
         "n_bad_delta": n_bad_delta,

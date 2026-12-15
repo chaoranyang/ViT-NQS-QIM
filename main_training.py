@@ -119,6 +119,13 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
     python main_training.py 0 400 1024 0 - - 1 in lamdrop=100,150,0.01
                                          【工程演示,非论文协议】(第 95 项):λ 在第 100–150 轮对数线性降到 0.01 倍后保持,lr 不变。
                                          文件名加 "-drop100-150x0.01",npz 记 lam_drop(默认 [−1, −1, −1])。
+    python main_training.py 0 600 1024 0 lamT=200 ls=15
+                                         (第 102 项):SR 之后接 optax 回退式线搜索
+                                         (= optax.chain(optax.sgd(lr), optax.scale_by_backtracking_linesearch(max_backtracking_steps=15)),
+                                         默认参数照抄 optax 0.2.2):当前 S 上的能量升高时步长乘 0.8 再试,最多回退 15 次,
+                                         下一轮起始步长 ×1.5(≤ 1)。[SR] 行多打印 ls_η、ls_n(✗ = 试满未满足)、ls_dE。
+                                         只与普通 SR 合用(不给 clip / hb / mu,reg=shift),只用于从头训练。
+                                         文件名加 "-ls15",npz 记 ls_steps(默认 −1)与逐轮 ls_eta、ls_ntry、ls_acc。
                                          形如 key=value 的参数(可写在任意位置,不占位置参数的序号):
                                          初始化 / 归一化读法覆盖(第 56 项读法扫描,交接文档 53- 第 7.8 节),
                                          键为 embed / ff(normal0.01 | lecun)、pos(位置编码标准差)、ln(complex | flax),
@@ -152,7 +159,7 @@ from ham_NO import get_conn as _get_conn_raw      # 邻居查询(扩展/补邻�
 #from ham_NO import H_act_on
 from functools import lru_cache
 from vit_complex import ViTNQS                    # 复数版 ViT
-from sr_jvp import sr_update, SrOps               # 复数 SR 更新
+from sr_jvp import sr_update, SrOps, make_value_fn   # 复数 SR 更新;make_value_fn 为第 102 项线搜索用
 from func_timer import Timers
 from diag_split import SplitDiagnostics, EU_EVERY # 误差分解诊断(只读);EU_EVERY 也用作 W_embed 快照间隔
 from pre_training import pre_train, NS_PRE, N_PRE  # 预训练(小 NS 上的子空间扩展 + SR)
@@ -264,6 +271,16 @@ if _DROP_ARG is not None:
     assert 0.0 < LAM_DROP[2] < 1.0, f"lamdrop 的倍数须在 (0, 1) 内,收到 {LAM_DROP[2]}"
     assert SCHED_MODE == "linear" and LAM_T is None and LAM_B is None, "lamdrop 只与 sched=linear 合用,且不与 lamT / lamb 同给"
     _sr_mod.LAM_DROP = LAM_DROP
+# 第 102 项【隐藏设置检验】:ls=K 时 SR 之后接 optax 回退式线搜索
+# (optax.chain(optax.sgd(lr), optax.scale_by_backtracking_linesearch(max_backtracking_steps=K)),默认参数照抄 optax 0.2.2)。
+# 只有当前 S 上的能量升高时才缩短步长;不给时 LS_STEPS = None,与之前逐位相同。读法与依据见 sr_jvp.LS_STEPS 的注释。
+_LS_ARG = _INIT_OVER.pop("ls", None)
+LS_STEPS = int(_LS_ARG) if _LS_ARG is not None else None
+if LS_STEPS is not None:
+    assert LS_STEPS >= 0, f"ls 须为非负整数,收到 {LS_STEPS}"
+    assert CLIP_REL is None and MOMENTUM_MU is None and SPRING_MU == 0.0 and REG_MODE == "shift", \
+        "ls 只与普通 SR 合用(reg=shift,不给 clip / hb / mu)"
+    _sr_mod.LS_STEPS = LS_STEPS
 # 逐轮换入追踪(第 63 项,只读诊断):trace=1 时每轮多打印一行 [换入],列出新进入 S 的构型(p 名次、激发深度、|E_loc|、
 # 主邻居是否在 S 内)与 |E_loc| 最大的构型。只在 SR 更新之后另算一遍局部能量,不改变任何训练数值。
 TRACE = _INIT_OVER.pop("trace", "0") not in ("0", "")
@@ -456,8 +473,15 @@ def subspace_iteration(model, S, NS_t, it, ops, timers, tag="iter", freeze=False
     # p / E_loc / f / S 并更新 θ(仍使用本轮前向得到的同一个 ψ)。
     x_Snext = x_jax[jnp.asarray(top_idx)]      # S_next 的图片 = Se_list[top_idx] 对应行
 
+    # 第 102 项:线搜索用的 value_fn = 固定 S_next 上的能量(复用本轮已编码的图片,形状不变,不重新编译)。
+    # 不开线搜索时传 None,sr_update 不进入新分支。
+    value_fn = None
+    if LS_STEPS is not None:
+        value_fn = make_value_fn(ops, bits_se_pad, N_se, bits_e if n_extra else None, n_extra,
+                                 S_next, Se_idx2)
+
     model, E, info = sr_update(model, S_next, Se_idx2, x_Snext, logpsi_all,
-                               it, timers=timers, ops=ops)
+                               it, timers=timers, ops=ops, value_fn=value_fn)
 
     # ---- (6b) 只读诊断:本轮 S_next 中各像素列是否被点亮、点亮构型的概率质量(不影响训练)----
     # lit_mask[n, j] = 第 n 个构型的 4 行中第 j 列是否有 1;p_S 为 S_next 上归一化的 |ψ|²(SR 用的同一组权重)
@@ -588,6 +612,9 @@ def run_training():
         name_tag += f"-clip{CLIP_REL:g}"      # 第 95 项(工程演示):步长截断 ‖x‖/‖θ‖ ≤ c
     if MOMENTUM_MU is not None:
         name_tag += f"-hb{MOMENTUM_MU:g}"     # 第 96 项:heavy-ball 动量 μ
+    if LS_STEPS is not None:
+        assert FREEZE_SRC is None, "ls 只用于从头训练(线搜索的 η 状态不随快照续训)"
+        name_tag += f"-ls{LS_STEPS}"          # 第 102 项:optax 回退式线搜索,最多回退 K 次
     # readout:npz 的 E / rel_err 记哪个能量(scan_logs 读 rel_err)。in 模式记 E_S,E_θ 另存 E_theta。
     diag =SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag,
                            readout=("E_S" if ELOC_MODE == "in" else "E_theta"))
@@ -629,6 +656,10 @@ def run_training():
               + "".join(f";第 {t} 轮 μ={_sr.spring_mu_at(t):.4f}" for t in (0, 100, 101, 125, 150, 300)))
     if _sr.CLIP_REL is not None:   # 默认不打印,log 开头与之前一致
         print(f"[配置] 步长截断: ‖x‖/‖θ‖ > {_sr.CLIP_REL:g} 时整体缩到 {_sr.CLIP_REL:g}(第 95 项,工程演示,非论文协议)")
+    if _sr.LS_STEPS is not None:   # 默认不打印,log 开头与之前一致
+        print(f"[配置] 线搜索: optax 回退式(Armijo),max_backtracking_steps={_sr.LS_STEPS},"
+              f"decrease={_sr.LS_DECREASE:g},increase={_sr.LS_INCREASE:g},max_lr={_sr.LS_MAX_LR:g},"
+              f"slope_rtol={_sr.LS_SLOPE_RTOL:g};判据看固定 S 上的 {'E_S' if ELOC_MODE == 'in' else 'E_θ'}(第 102 项)")
     if _sr.MOMENTUM_MU is not None:   # 默认不打印,log 开头与之前一致
         print(f"[配置] heavy-ball 动量: μ = {_sr.MOMENTUM_MU:g},m ← μm + x,θ ← θ − lr·m"
               f"(第 96 项;= optax.sgd(lr, momentum=μ),持续方向步长 ×{1 / (1 - _sr.MOMENTUM_MU):g})")
@@ -732,6 +763,7 @@ def run_training():
     #       从没点亮过的列(lit_count_pre = lit_count = 0)应严格为 0。
     Wemb_start = embed_W(model)
     Wemb_hist, Wemb_iter = [], []
+    LS_ETA, LS_NTRY, LS_ACC = [], [], []   # 第 102 项:逐轮线搜索记录(不开线搜索时为 1 / 0 / True)
 
     # ---- 0.5 只读诊断:子空间与全部参数的快照(第 43 项,不影响训练)----
     # 用途:① 离线检查自旋翻转对称(S 是否闭合、伙伴构型的 |ψ|² 是否相等,sym_check.py);
@@ -778,7 +810,10 @@ def run_training():
             clip_rel=CLIP_REL if CLIP_REL is not None else -1.0,   # 第 95 项(工程演示):步长截断阈值(−1 = 不截断)
             hb_mu=MOMENTUM_MU if MOMENTUM_MU is not None else -1.0,   # 第 96 项:heavy-ball 动量 μ(−1 = 不用)
             lam_drop=np.asarray(LAM_DROP if LAM_DROP is not None else (-1, -1, -1.0), dtype=float),  # 第 95 项:(t0, t1, factor)
-            s0_mode=S0_MODE, s0_m=S0_M)                 # 第 76 项:初始子空间构造(window 时 s0_m = -1)
+            s0_mode=S0_MODE, s0_m=S0_M,                 # 第 76 项:初始子空间构造(window 时 s0_m = -1)
+            ls_steps=LS_STEPS if LS_STEPS is not None else -1,   # 第 102 项:线搜索最多回退次数(−1 = 不用)
+            ls_eta=np.asarray(LS_ETA, dtype=float), ls_ntry=np.asarray(LS_NTRY, dtype=int),
+            ls_acc=np.asarray(LS_ACC, dtype=bool))      # 第 102 项:逐轮接受的 η、试步次数、是否满足判据
 
     # ---- 0.3 正式训练的初始子空间 ----
     # S 初始为 ini_config(NS):活性窗口小体系精确基态的 top-NS(见 config.py)。
@@ -807,6 +842,7 @@ def run_training():
         theta_pre = param_vec(model) if is_snap else None
         model, S_next, E, info, Se_idx2, logpsi_all = subspace_iteration(
             model, S, NS, it, ops, timers, tag="iter", freeze=(S_frozen is not None and not RESUME_FREE))
+        LS_ETA.append(info["ls_eta"]); LS_NTRY.append(info["ls_ntry"]); LS_ACC.append(info["ls_acc"])
 
         # ---- 误差分解诊断(只读;所有量与 E 对应同一对 (θ_t, S_{t+1}),细节见 diag_split.py)----
         with timers.scope("diag"):
