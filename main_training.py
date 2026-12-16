@@ -130,6 +130,12 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
                                          下一轮起始步长 ×1.5(≤ 1)。[SR] 行多打印 ls_η、ls_n(✗ = 试满未满足)、ls_dE。
                                          只与普通 SR 合用(不给 clip / hb / mu,reg=shift),只用于从头训练。
                                          文件名加 "-ls15",npz 记 ls_steps(默认 −1)与逐轮 ls_eta、ls_ntry、ls_acc。
+    python main_training.py 0 600 1024 0 lamT=100 solver=cg_eig
+                                         求解器开关(12-16,基础设施):cg(默认)= 参数空间 jax cg;
+                                         cg_eig = 同一个 jax cg(tol 1e-5、x0 = 0、maxiter = 10·P)换到 K = ÔÔᵀ 的本征基上跑,
+                                         精确算术下与 cg 逐步相同,λ 小时快约 30 倍;exact = 精确解(只作对照)。
+                                         不与 SPRING、CG 热启动、第 8 个参数 grad 合用。文件名加 "-solvEig" / "-solvExact",
+                                         npz 记 solver。推导与验证见 holistic/笔记/求解器开关.md。
                                          形如 key=value 的参数(可写在任意位置,不占位置参数的序号):
                                          初始化 / 归一化读法覆盖(第 56 项读法扫描,交接文档 53- 第 7.8 节),
                                          键为 embed / ff(normal0.01 | lecun)、pos(位置编码标准差)、ln(complex | flax),
@@ -285,6 +291,23 @@ if LS_STEPS is not None:
     assert CLIP_REL is None and MOMENTUM_MU is None and SPRING_MU == 0.0 and REG_MODE == "shift", \
         "ls 只与普通 SR 合用(reg=shift,不给 clip / hb / mu)"
     _sr_mod.LS_STEPS = LS_STEPS
+# 求解器开关(12-16,基础设施):solver=cg(默认,参数空间 CG,与之前逐位相同)| cg_eig(同一个 jax cg 换到 K = ÔÔᵀ 的
+# 本征基上跑,精确算术下逐步相同,快约 30 倍)| exact(精确解,只作对照)。推导与验证见 sr_jvp.SOLVER 的注释。
+SOLVER = _INIT_OVER.pop("solver", "cg")
+assert SOLVER in _sr_mod._SOLVERS, f"solver 可选 {_sr_mod._SOLVERS},收到 {SOLVER!r}"
+if SOLVER != "cg":
+    assert SPRING_MU == 0.0 and not _sr_mod.CG_WARM_START, "solver=cg_eig / exact 不与 SPRING、CG 热启动合用(右端须在行空间内)"
+_sr_mod.SOLVER = SOLVER
+# 第 104 项【隐藏设置检验】:lsl=K 时 λ 回退(调度值的整步在固定 S 上升能量就把 λ 乘 2 重解,最多 K 次;每轮从调度值重来)。
+# 不给时 LSL_STEPS = None,与之前逐位相同。读法与依据见 sr_jvp.LSL_STEPS 的注释。
+_LSL_ARG = _INIT_OVER.pop("lsl", None)
+LSL_STEPS = int(_LSL_ARG) if _LSL_ARG is not None else None
+if LSL_STEPS is not None:
+    assert LSL_STEPS >= 0, f"lsl 须为非负整数,收到 {LSL_STEPS}"
+    assert SOLVER != "cg", "lsl 需要 solver=cg_eig 或 exact(复用同一轮的本征分解)"
+    assert LS_STEPS is None and CLIP_REL is None and MOMENTUM_MU is None and SPRING_MU == 0.0 and REG_MODE == "shift", \
+        "lsl 只与普通 SR 合用(reg=shift,不给 ls / clip / hb / mu)"
+    _sr_mod.LSL_STEPS = LSL_STEPS
 # 逐轮换入追踪(第 63 项,只读诊断):trace=1 时每轮多打印一行 [换入],列出新进入 S 的构型(p 名次、激发深度、|E_loc|、
 # 主邻居是否在 S 内)与 |E_loc| 最大的构型。只在 SR 更新之后另算一遍局部能量,不改变任何训练数值。
 TRACE = _INIT_OVER.pop("trace", "0") not in ("0", "")
@@ -351,6 +374,8 @@ if RESUME_FREE:
 if ELOC_MODE != "full":
     import sr_jvp as _sr_mod
     _sr_mod.ELOC_MODE = ELOC_MODE
+# 求解器开关:读法 C 的 f_C 在行空间之外,样本空间解法不适用(sr_jvp.solve_rowspace 里还有运行时断言)
+assert not (SOLVER != "cg" and ELOC_MODE == "grad"), "solver=cg_eig / exact 不与第 8 个参数 grad 合用"
 if FREEZE_SRC is not None:
     assert FREEZE_IT is not None, "冻结模式需要第 6 个参数:冻结起点轮数(如 300)"
     assert not DO_PRETRAIN, "冻结模式从来源快照的参数出发,不能同时开启预训练(第 4 个参数须为 0)"
@@ -481,7 +506,7 @@ def subspace_iteration(model, S, NS_t, it, ops, timers, tag="iter", freeze=False
     # 第 102 项:线搜索用的 value_fn = 固定 S_next 上的能量(复用本轮已编码的图片,形状不变,不重新编译)。
     # 不开线搜索时传 None,sr_update 不进入新分支。
     value_fn = None
-    if LS_STEPS is not None:
+    if LS_STEPS is not None or LSL_STEPS is not None:     # 第 104 项 λ 回退用同一个 value_fn
         value_fn = make_value_fn(ops, bits_se_pad, N_se, bits_e if n_extra else None, n_extra,
                                  S_next, Se_idx2)
 
@@ -628,6 +653,11 @@ def run_training():
     if LS_STEPS is not None:
         assert FREEZE_SRC is None, "ls 只用于从头训练(线搜索的 η 状态不随快照续训)"
         name_tag += f"-ls{LS_STEPS}"          # 第 102 项:optax 回退式线搜索,最多回退 K 次
+    if LSL_STEPS is not None:
+        assert FREEZE_SRC is None, "lsl 只用于从头训练"
+        name_tag += f"-lsl{LSL_STEPS}"        # 第 104 项:λ 回退,最多 K 次
+    if SOLVER != "cg":
+        name_tag += {"cg_eig": "-solvEig", "exact": "-solvExact"}[SOLVER]   # 求解器开关(12-16)
     # readout:npz 的 E / rel_err 记哪个能量(scan_logs 读 rel_err)。in 模式记 E_S,E_θ 另存 E_theta。
     diag =SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag,
                            readout=("E_S" if ELOC_MODE == "in" else "E_theta"))
@@ -669,6 +699,13 @@ def run_training():
               + "".join(f";第 {t} 轮 μ={_sr.spring_mu_at(t):.4f}" for t in (0, 100, 101, 125, 150, 300)))
     if _sr.CLIP_REL is not None:   # 默认不打印,log 开头与之前一致
         print(f"[配置] 步长截断: ‖x‖/‖θ‖ > {_sr.CLIP_REL:g} 时整体缩到 {_sr.CLIP_REL:g}(第 95 项,工程演示,非论文协议)")
+    if _sr.SOLVER != "cg":   # 默认不打印,log 开头与之前一致
+        print(f"[配置] 求解器: {_sr.SOLVER}(在 K = ÔÔᵀ 的本征基上解;"
+              + ("同一个 jax cg,tol 1e-5、x0 = 0、maxiter = 10·P" if _sr.SOLVER == "cg_eig" else "精确解,只作对照")
+              + ";见 holistic/笔记/求解器开关.md)")
+    if _sr.LSL_STEPS is not None:   # 默认不打印,log 开头与之前一致
+        print(f"[配置] λ 回退: 调度值整步在固定 S 上不满足 Armijo(slope_rtol={_sr.LS_SLOPE_RTOL:g})时 λ ×{_sr.LSL_FACTOR:g} 重解,"
+              f"最多 {_sr.LSL_STEPS} 次;η 固定 1;每轮从调度值重来(第 104 项)")
     if _sr.LS_STEPS is not None:   # 默认不打印,log 开头与之前一致
         print(f"[配置] 线搜索: optax 回退式(Armijo),max_backtracking_steps={_sr.LS_STEPS},"
               f"decrease={_sr.LS_DECREASE:g},increase={_sr.LS_INCREASE:g},max_lr={_sr.LS_MAX_LR:g},"
@@ -777,6 +814,7 @@ def run_training():
     Wemb_start = embed_W(model)
     Wemb_hist, Wemb_iter = [], []
     LS_ETA, LS_NTRY, LS_ACC = [], [], []   # 第 102 项:逐轮线搜索记录(不开线搜索时为 1 / 0 / True)
+    LSL_LAM, LSL_NTRY, LSL_ACC = [], [], []   # 第 104 项:逐轮 λ 回退记录(不开时为调度 λ / 0 / True)
 
     # ---- 0.5 只读诊断:子空间与全部参数的快照(第 43 项,不影响训练)----
     # 用途:① 离线检查自旋翻转对称(S 是否闭合、伙伴构型的 |ψ|² 是否相等,sym_check.py);
@@ -826,7 +864,11 @@ def run_training():
             s0_mode=S0_MODE, s0_m=S0_M,                 # 第 76 项:初始子空间构造(window 时 s0_m = -1)
             ls_steps=LS_STEPS if LS_STEPS is not None else -1,   # 第 102 项:线搜索最多回退次数(−1 = 不用)
             ls_eta=np.asarray(LS_ETA, dtype=float), ls_ntry=np.asarray(LS_NTRY, dtype=int),
-            ls_acc=np.asarray(LS_ACC, dtype=bool))      # 第 102 项:逐轮接受的 η、试步次数、是否满足判据
+            ls_acc=np.asarray(LS_ACC, dtype=bool),      # 第 102 项:逐轮接受的 η、试步次数、是否满足判据
+            solver=SOLVER,                              # 求解器开关(12-16):cg = 之前的全部 run
+            lsl_steps=LSL_STEPS if LSL_STEPS is not None else -1,   # 第 104 项:λ 回退最多次数(−1 = 不用)
+            lsl_lam=np.asarray(LSL_LAM, dtype=float), lsl_ntry=np.asarray(LSL_NTRY, dtype=int),
+            lsl_acc=np.asarray(LSL_ACC, dtype=bool))    # 第 104 项:逐轮接受的 λ、试步次数、是否满足判据
 
     # ---- 0.3 正式训练的初始子空间 ----
     # S 初始为 ini_config(NS):活性窗口小体系精确基态的 top-NS(见 config.py)。
@@ -856,6 +898,7 @@ def run_training():
         model, S_next, E, info, Se_idx2, logpsi_all = subspace_iteration(
             model, S, NS, it, ops, timers, tag="iter", freeze=(S_frozen is not None and not RESUME_FREE))
         LS_ETA.append(info["ls_eta"]); LS_NTRY.append(info["ls_ntry"]); LS_ACC.append(info["ls_acc"])
+        LSL_LAM.append(info["lsl_lam"]); LSL_NTRY.append(info["lsl_ntry"]); LSL_ACC.append(info["lsl_acc"])
 
         # ---- 误差分解诊断(只读;所有量与 E 对应同一对 (θ_t, S_{t+1}),细节见 diag_split.py)----
         with timers.scope("diag"):

@@ -72,6 +72,20 @@ from hyperpara import train as train_cfg   # 学习率/对角位移调度参数
 
 # CG 初值:False = 每步冷启动 x0 = 0(NetKet 默认的实际行为,第 44 项起);True = 用上一轮的解热启动(第 0–43 项)
 CG_WARM_START = False
+# 求解器(12-16,基础设施;推导与验证见 holistic/笔记/求解器开关.md):
+#   "cg"     (默认):参数空间 jax cg(tol 1e-5、atol 0、x0 = 0),matvec = Ôᵀ(Ô v) + λv,与之前逐位相同。
+#   "cg_eig" :同一个 jax cg、同样的 tol / x0 / maxiter(= 10·P,参数空间的默认值),换到 K = ÔÔᵀ 的本征基上跑。
+#              依据:S = ÔᵀÔ 的秩 ≤ 2NS = 2048 ≪ P = 18688;冷启动且 f = c·Ôᵀy 在行空间内 ⇒ CG 的每个迭代向量
+#              都在右奇异向量 v_i = Ôᵀu_i/σ_i 张成的子空间里,那里 (S + λ) 是对角的 diag(σ² + λ),
+#              换的是正交基,内积与残差范数不变 ⇒ 精确算术下与参数空间 CG 逐步相同,只差舍入。
+#              数值作用:每轮从约 7600 次 2048×18688 的 fp64 矩阵乘(λ = 5e-5 时约 30 s)变成一次 K 与一次
+#              2048 维本征分解(CPU 约 1 s),与 λ 无关。
+#   "exact"  :精确解 x = c·ÔᵀU diag(1/(σ² + λ)) Uᵀy(推出恒等式 (ÔᵀÔ + λ)⁻¹Ôᵀ = Ôᵀ(ÔÔᵀ + λ)⁻¹)。
+#              不是论文的数值(论文用 CG tol 1e-5),只作对照与诊断。
+#   后两者要求 f_solve = c·Ôᵀy(运行时断言,相对差 ≤ 1e-12),所以不能与 SPRING、读法 C("grad")、CG 热启动同用。
+#   由 main_training.py 的命令行 solver=... 设置。
+SOLVER = "cg"
+_SOLVERS = ("cg", "cg_eig", "exact")
 
 # 正则读法(见模块说明第 3 条):"shift" = SR(diag_shift=λ);"scale" = SR(diag_scale=λ) 且 diag_shift 留 NetKet 默认值;
 # "rel" = 纯相对正则 S + λ·diag(S)(引文 [10] 原式,第 79 项)。由 main_training.py 的命令行覆盖 reg=... 设置。
@@ -203,6 +217,16 @@ LS_DECREASE = 0.8       # optax decrease_factor
 LS_INCREASE = 1.5       # optax increase_factor
 LS_MAX_LR = 1.0         # optax max_learning_rate(η ≤ 1:实际步长不超过论文写的 lr(t))
 LS_SLOPE_RTOL = 1e-4    # optax slope_rtol(atol = rtol = 0)
+# 第 104 项【隐藏设置检验,重开"自适应 λ(LM 式)"】:λ 回退(12-16 用户批准)。
+#   每轮先用调度值 λ_sched(t)、η = 1 试整步 θ − lr·x(λ);判据与第 102 项相同(固定 S 上
+#   E_new ≤ E₀ + LS_SLOPE_RTOL·slope,slope = −lr‖x‖²,NaN 记违反);不满足就 λ ← LSL_FACTOR·λ 重解再试,
+#   最多 LSL_STEPS 次回退;都不满足时照样用最后一次(同 optax 不拒绝)。下一轮重新从调度值开始(不继承)。
+#   物理作用:与缩 η(第 102 项)不同,抬 λ 只压 σ² ≲ λ 的软分量,刚方向仍走满步。悬崖那一步(第 84 项第 200 轮)
+#   缩 η 最好只降 0.4%,λ 抬到 1.6e-3 降 21%(悬崖步长扫描_A_λ.out)。从小往大试、第一个通过就停 ⇒ 取能降能量的最小 λ。
+#   只与 SOLVER = cg_eig / exact 合用(同一轮本征分解复用,每次回退只多一次对角 CG + 一次能量)。
+#   LSL_STEPS = None(默认):不进入新分支,数值与之前逐位相同。由命令行 lsl=K 设置。
+LSL_STEPS = None
+LSL_FACTOR = 2.0
 
 
 def lam_drop_factor(it):
@@ -337,6 +361,17 @@ class SrOps:
             # 当前 JAX(0.11.0)的 cg 返回的 info 恒为 None(占位),不报告收敛状态;判断 CG 质量要看 resid
             return delta, info
         self.cg_solve = jax.jit(_cg_solve)
+
+        # SOLVER = "cg_eig":同一个 jax cg 在 K = ÔÔᵀ 本征基上的对角系统 diag(σ² + λ) a = b 上跑。
+        # tol / atol / x0 用 jax 默认(1e-5 / 0 / 0,与上面 _cg_solve 相同);maxiter 由调用方给 10·P
+        # (参数空间里 jax 的默认值;这里向量只有 2NS 维,不给就会变成 10·2NS,与参数空间不同)。
+        # 数值作用:matvec 变成逐元乘,每次迭代 O(2NS);输入放在 CPU 设备上,jit 随输入在 CPU 上跑,
+        # 省掉每次迭代的 GPU 核函数启动开销。
+        def _cg_diag(d, b, maxiter):
+            a, _ = jax.scipy.sparse.linalg.cg(lambda v: d * v, b, maxiter=maxiter)
+            return a
+        self.cg_diag = jax.jit(_cg_diag, static_argnums=2)
+        self.cpu = jax.devices("cpu")[0]
 
         # 第 103 项(ELOC_MODE = "grad"):对一块构型的前向 [Re logψ, Im logψ] 做 vjp,
         # 返回 Σ_j [ga_j ∂Re logψ_j/∂vec + gb_j ∂Im logψ_j/∂vec](长度 P)。
@@ -547,6 +582,56 @@ def make_vjp_fn(ops, bits_se_pad, N_se, bits_e_pad, n_extra):
     return vjp_fn
 
 
+def solve_rowspace(ops, O_solve, f_solve, y, coef, shift, mode, return_eig=False):
+    """
+    SOLVER = "cg_eig" / "exact":在 K = ÔÔᵀ 的本征基上解 (ÔᵀÔ + shift·I) x = f_solve(推导见模块常量 SOLVER 的注释、
+    holistic/笔记/求解器开关.md)。返回 (x, rel_chk),rel_chk = ‖c·Ôᵀy − f_solve‖/‖f_solve‖(前提检查)。
+
+    记 K = U diag(σ²) Uᵀ,v_i = Ôᵀu_i/σ_i(正交归一,(ÔᵀÔ + λ)v_i = (σ_i² + λ)v_i),g = Uᵀy:
+      f 在 v_i 上的分量 b_i = v_iᵀf = c·σ_i·g_i;
+      "exact" :x = Σ b_i/(σ_i² + λ)·v_i = ÔᵀU [c·g/(σ² + λ)];
+      "cg_eig":对角系统 diag(σ² + λ) a = b 上跑与参数空间相同的 jax cg(x0 = 0,maxiter = 10·P),
+                x = Σ a_i v_i = ÔᵀU (a/σ)。a_i 是 σ_i 乘一个多项式,逐分量除以 σ 不放大相对误差;σ_i = 0 的方向 b = a = 0,置 0。
+    """
+    assert not CG_WARM_START, f"SOLVER={mode} 只与 CG 冷启动合用(热启动的 x0 可在行空间外)"
+    # 前提:f_solve 恰为 c·Ôᵀy(在 Ô 的行空间内)。SPRING 的 λμx_{t−1}、读法 C 的 f_C 都会破坏它
+    f_chk = coef * (O_solve.T @ y)
+    rel_chk = float(np.linalg.norm(f_chk - f_solve) / max(np.linalg.norm(f_solve), 1e-300))
+    assert rel_chk <= 1e-12, f"SOLVER={mode} 需要 f = c·Ôᵀy(行空间内),实际相对差 {rel_chk:.1e}"
+    eig = rowspace_eig(O_solve, y)
+    x = rowspace_x(ops, O_solve, eig, coef, shift, mode)
+    if return_eig:                                             # λ 回退要复用同一次本征分解
+        return x, rel_chk, eig
+    return x, rel_chk
+
+
+def rowspace_eig(O_solve, y):
+    """K = ÔÔᵀ 的本征分解与 g = Uᵀy。与 λ 无关:同一轮换 λ 重解(λ 回退)时复用,只需再跑 rowspace_x。"""
+    import scipy.linalg
+    K = O_solve @ O_solve.T                                    # (2NS, 2NS) 样本空间 Gram 矩阵
+    s2, U = scipy.linalg.eigh(K, driver="evd")                 # 升序;舍入可使最小的几个略为负(真实值 ≥ 0)
+    s2 = np.clip(s2, 0.0, None)
+    return s2, U, U.T @ y
+
+
+def rowspace_x(ops, O_solve, eig, coef, shift, mode):
+    """给定 rowspace_eig 的结果,解 (ÔᵀÔ + shift·I) x = c·Ôᵀy(公式见 solve_rowspace)。"""
+    s2, U, g = eig
+    if mode == "exact":
+        c = coef * g / (s2 + shift)
+    elif mode == "cg_eig":
+        sig = np.sqrt(s2)
+        b = coef * sig * g                                     # f 在 v_i 上的分量
+        d = s2 + shift                                         # 对角化后的 S + λ
+        a = np.asarray(ops.cg_diag(jax.device_put(d, ops.cpu), jax.device_put(b, ops.cpu),
+                                   10 * O_solve.shape[1]))     # maxiter = 10·P,同参数空间 jax cg 的默认值
+        pos = sig > 0
+        c = np.where(pos, a / np.where(pos, sig, 1.0), 0.0)
+    else:
+        raise ValueError(f"未知的 SOLVER {mode!r},可选 {_SOLVERS}")
+    return O_solve.T @ (U @ c)
+
+
 def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None, value_fn=None, vjp_fn=None):
     """
     执行一步 SR 参数更新(NetKet 忠实路径:物化 O + 稠密 CG + 更新,无守卫)。
@@ -720,9 +805,16 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None, value
                 f_solve = f + spring_term
         else:
             raise ValueError(f"未知的 REG_MODE {REG_MODE!r},可选 {_REG_MODES}")
-        x_hat, cg_info = ops.cg_solve(
-            jnp.asarray(O_solve), jnp.asarray(f_solve), shift, x0
-        )
+        if SOLVER == "cg":
+            x_hat, cg_info = ops.cg_solve(
+                jnp.asarray(O_solve), jnp.asarray(f_solve), shift, x0
+            )
+        else:
+            # 求解器开关(12-16):同一个方程在 2NS 维样本空间里解;y 与 f 的关系见 SOLVER 的注释。
+            # "in" / "full" / 等权三种读法都是 f = FORCE_COEF·O_flatᵀy,"scale" / "rel" 换成 Ô 后同理。
+            x_hat, _, eig_cache = solve_rowspace(ops, O_solve, f_solve, y, FORCE_COEF, shift, SOLVER,
+                                                 return_eig=True)
+            cg_info = None
         x_hat = np.asarray(x_hat)
         delta = x_hat / D if D is not None else x_hat     # 换回原参数坐标
         cg_info = int(np.asarray(cg_info)) if cg_info is not None else -1
@@ -774,6 +866,33 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None, value
         ops.ls_eta = ls_eta                           # optax 不拒绝:不满足时也用最后一个 η
         ls_dE = E_new - E0
 
+    # ---- 7.7 第 104 项:λ 回退(LSL_STEPS = None 时不进入,第 8 步与之前逐位相同)----
+    lsl_lam, lsl_ntry, lsl_acc, lsl_dE, lsl_ratio = lam, 0, True, float("nan"), delta_ratio
+    if LSL_STEPS is not None:
+        assert value_fn is not None, "LSL_STEPS 需要 value_fn(当前 S 上的能量)"
+        assert SOLVER != "cg" and LS_STEPS is None and CLIP_REL is None and MOMENTUM_MU is None \
+            and SPRING_MU == 0 and REG_MODE == "shift", "λ 回退只与 solver=cg_eig/exact、reg=shift、无 ls/clip/hb/mu 合用"
+        E0 = E_S if ELOC_MODE == "in" else E
+        lam_try, x_try = lam, delta                    # 第 0 次:调度值 λ 的解(上面已解出)
+        with timers.scope("lsl"):
+            for k in range(LSL_STEPS + 1):
+                if k > 0:
+                    lam_try = LSL_FACTOR * lam_try
+                    x_try = rowspace_x(ops, O_solve, eig_cache, FORCE_COEF, lam_try, SOLVER)
+                u = -lr * x_try
+                slope = float(np.dot(u, x_try))        # = −lr‖x‖²,与第 102 项 slope 同一定义(η = 1)
+                E_new = float(value_fn(vec + u))
+                lsl_ntry = k + 1
+                violation = E_new - E0 - LS_SLOPE_RTOL * slope
+                if not np.isfinite(violation):
+                    violation = np.inf
+                if violation <= 0.0:
+                    break
+            lsl_acc = bool(violation <= 0.0)
+        lsl_lam, lsl_dE = lam_try, E_new - E0
+        lsl_ratio = float(np.linalg.norm(x_try) / max(np.linalg.norm(vec), 1e-30))
+        delta_step = x_try                             # 第 8 步按 θ − lr·delta_step 更新
+
     warn = []
     if n_bad_eloc:
         warn.append(f"E_loc非有限×{n_bad_eloc}")
@@ -799,6 +918,8 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None, value
              if MOMENTUM_MU is not None else "")   # 第 96 项:动量监控
           + (f" ls_η={ls_eta:.3e} ls_n={ls_ntry}{'' if ls_acc else '✗'} ls_dE={ls_dE:+.2e}"
              if LS_STEPS is not None else "")    # 第 102 项:接受的 η、试了几次(✗ = 试满未满足)、E_new − E₀
+          + (f" lsl_λ={lsl_lam:.2e} lsl_n={lsl_ntry}{'' if lsl_acc else '✗'} lsl_dE={lsl_dE:+.2e} ‖x_acc‖/‖θ‖={lsl_ratio:.2e}"
+             if LSL_STEPS is not None else "")   # 第 104 项:接受的 λ、试了几次(✗ = 试满未满足)、E_new − E₀、实际步长
           + (f" dC={dC:.3e} cosC={cosC:+.5f}" if ELOC_MODE == "grad" else ""))   # 第 103 项:‖f_C − f_A‖/‖f_A‖ 与夹角
     if gradC_chk is not None:
         print(f"          [C自检] ‖∂E_S − f_in‖/‖f_in‖ = {gradC_chk[0]:.1e};|E_t − E| = {gradC_chk[1]:.1e};"
@@ -822,7 +943,10 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None, value
         "ls_eta": ls_eta,          # 第 102 项:线搜索接受的 η(默认恒为 1.0)
         "ls_ntry": ls_ntry,        # 第 102 项:试了几次(默认 0 = 未开线搜索)
         "ls_acc": ls_acc,          # 第 102 项:是否满足 Armijo 判据(试满未满足为 False)
-        "ls_dE": ls_dE,            # 第 102 项:最后一次试步的 E_new − E₀(默认 nan)
+        "ls_dE": ls_dE,
+        "lsl_lam": lsl_lam,        # 第 104 项:λ 回退接受的 λ(默认 = 调度值)
+        "lsl_ntry": lsl_ntry,      # 第 104 项:试了几次(默认 0)
+        "lsl_acc": lsl_acc,        # 第 104 项:是否满足判据            # 第 102 项:最后一次试步的 E_new − E₀(默认 nan)
         "resid": resid,
         "n_bad_eloc": n_bad_eloc,
         "n_bad_delta": n_bad_delta,
