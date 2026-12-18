@@ -4,7 +4,87 @@
 [![Status](https://img.shields.io/badge/status-incomplete-orange)]()
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
-## 代码结构
+复现 arXiv:2408.13050（*Vision Transformer Neural Quantum States for Impurity Models*）的 Fig. 2：
+单轨道 Anderson 杂质模型（$N_b = 39$，natural orbital 表示），复数参数 ViT，子空间扩展 + SR。
 
+## 当前状态
 
----
+**Fig. 2(b)**（链几何、常规 VMC）：$N_s$ = 256 / 512 / 1024 的末 200 轮能量平均与论文之比为 1.41 / 1.30 / 0.96。
+
+![Fig. 2(b) 设置的结果](docs/fig2b_vmc.png)
+
+Fig. 2(b) 设置的结果（seed 0）。网络、SR 与调度和 Fig. 2(a) 相同，采样器、算符与 SR 驱动用 NetKet 3.22.3。
+细线为逐轮值（含 MC 噪声），粗线为末 200 轮能量平均，虚线为论文 Fig. 2(b) 的平台（按像素读取，约 ±5%）。
+
+**Fig. 2(a)**（NO 表示、子空间扩展）：按论文写明的设置可以稳定收敛，末值为论文的 0.80 / 1.78 / 2.85 倍；
+但没有论文的定性行为（约第 300 轮进入平台、平台随 $N_s$ 分层）。
+
+![按论文写明的设置得到的 Fig. 2(a)](docs/fig2a_literal.png)
+
+按论文写明的设置得到的 Fig. 2(a)（256 seed 0、512 seed 1、1024 seed 0）。实线为我们的结果，同色虚线为论文曲线（从论文矢量图提取）。
+512 和 1024 在第 300 轮后仍缓慢下降，三条曲线没有明显分层。
+子图：第 999 轮子空间 $S$ 上的概率分布 $\mathcal{P}_\theta(s)$ 按名次排列，黑点为论文插图（$N_s = 2048$），灰线为精确基态。
+前 100 名三者重合，差别在尾部。
+
+## 环境
+
+Python 3.12，双精度（`jax_enable_x64`）。本机使用的版本：
+
+| 包 | 版本 | 用途 |
+|---|---|---|
+| jax / jaxlib | 0.11.0 | 全部 |
+| flax（`nnx`） | 0.12.8 | 网络 |
+| optax | 0.2.8 | 调度、线搜索 |
+| numpy / scipy | 2.4.6 / 1.18.0 | 哈密顿量、ED |
+| netket | 3.22.3 | **只用于 Fig. 2(b)**（采样器、算符、SR 驱动）；Fig. 2(a) 不依赖 NetKet |
+
+## 核心文件
+
+| 文件 | 内容 |
+|---|---|
+| `hyperpara.py` | 物理参数、网络结构、训练调度（全部取论文写明的值） |
+| `vit_complex.py` | 复数参数 ViT（patch 嵌入、Pre-LN、多头注意力、FFN、输出 $\sum\log\cosh$）；单独运行为自检 |
+| `ham_NO.py`、`NO_hf.py` | NO 表示的哈密顿量（平均场密度矩阵定义 NO，Lanczos 建链）与非零矩阵元 |
+| `ham_chain.py` | 链几何的哈密顿量（Fig. 2(b)） |
+| `config.py` | 初始子空间、构型到图片的编码 |
+| `sr_jvp.py` | 局部能量、力、QGT（JVP 实现）与 SR 求解，λ / lr 调度 |
+| `main_training.py` | Fig. 2(a) 主程序：子空间扩展 → 截断 → SR，逐轮记录 |
+| `diag_split.py` | 误差分解诊断（被主程序调用）；单独运行为自检 |
+| `vmc_chain.py` | Fig. 2(b)：NetKet 采样 + 我们的 ViT |
+| `plot_fig2a.py`、`plot_fig2b.py` | 画 Fig. 2(a)、2(b) |
+| `ed_reference.py`、`golden_check.py`、`check_precision.py` | 小体系 ED 基准、NO 基检验、双精度检查 |
+
+其余脚本是排查过程中的离线诊断（QGT 谱、对称性、可达性、监督拟合等），不参与训练。
+`调试日志.md` 记录了每一项改动与实验的结果。
+
+## 运行
+
+所有命令在仓库根目录执行。**不加任何开关即论文写明的设置**；命令行里 `key=value` 形式的开关都是排查用的，默认关闭。
+
+**Fig. 2(a)**（参数依次为 seed、步数、$N_s$）：
+
+```bash
+python main_training.py 0 1000 256
+python main_training.py 1 1000 512
+python main_training.py 0 1000 1024
+```
+
+- 输出 `logs/train_NS{Ns}_seed{seed}_{commit}.log / .npz`（同名已存在时加时间戳，不覆盖）。
+- `python plot_fig2a.py` 画图。叠加论文曲线时会从根目录的论文 PDF（`2408.13050v1主论文.pdf`）提取矢量曲线；找不到 PDF 时自动退回到只画论文末值。
+
+**Fig. 2(b)**：
+
+```bash
+python vmc_chain.py 0 1000 1024 hop=-1
+```
+
+- `hop=-1` 把全部跃迁取负（等价于规范变换 $c_i \to (-1)^i c_i$，谱不变）；只是让第 0 轮的随机网络落在论文图框内，详见文件头。
+- 输出 `logs/vmc_NS{Ns}_seed{seed}_{commit}*.log / .npz`；`python plot_fig2b.py` 画图。
+
+**自检**：`python vit_complex.py`、`python diag_split.py`、`python golden_check.py`。
+
+## 读数约定
+
+- $\mathrm{rel} = |E - E_{\mathrm{REF}}| / |E_{\mathrm{REF}}|$，$E_{\mathrm{REF}} = -25.761016092729$（$N_b = 39$，DMRG，单独计算）。
+- log 中的 `E` 是论文 Eq. (S7) 的估计量：外层对截断后的子空间 $S$ 求和（按 $|\psi|^2$ 在 $S$ 内归一化），
+  局部能量含 $S$ 外的邻居构型。
