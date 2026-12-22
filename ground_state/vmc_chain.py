@@ -255,7 +255,7 @@ def main():
 
     # log 实时写入;npz 每 100 轮存一次,中途停掉也有数据;同名已存在时加时间戳,不覆盖
     commit = git_commit_tag()
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # 脚本在 ground_state/ 下,logs/ 与 figures/ 在上一级(仓库根目录)
     os.makedirs(os.path.join(here, "logs"), exist_ok=True)
     base = os.path.join(here, "logs", f"vmc_NS{ns}_seed{seed}_{commit}" + ("-hopNeg" if hop == -1 else "")
                         + ("-eigCG" if solver == "eig" else ""))

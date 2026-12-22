@@ -291,7 +291,7 @@ def measure(NS):
 
 
 def out_path(commit):
-    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", f"energy_select_{commit}")
+    base = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs", f"energy_select_{commit}")
     if os.path.exists(base + ".npz"):                        # 不覆盖已有结果
         base += time.strftime("_%Y%m%d-%H%M%S")
     return base + ".npz"

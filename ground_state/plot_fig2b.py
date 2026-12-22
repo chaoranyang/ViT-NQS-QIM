@@ -35,7 +35,7 @@ HOP_STYLE = {-1: "-", 1: "-."}
 TAIL = 200
 WIN = 21
 
-here = os.path.dirname(os.path.abspath(__file__))
+here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # 脚本在 ground_state/ 下,logs/ 与 figures/ 在上一级(仓库根目录)
 out_arg = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("out=")]
 files = [a for a in sys.argv[1:] if not a.startswith("out=")] or \
     sorted(glob.glob(os.path.join(here, "logs", "vmc_*.npz")), key=os.path.getmtime)

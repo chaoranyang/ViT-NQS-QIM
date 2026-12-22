@@ -38,7 +38,11 @@ Python 3.12，双精度（`jax_enable_x64`）。本机使用的版本：
 | numpy / scipy | 2.4.6 / 1.18.0 | 哈密顿量、ED |
 | netket | 3.22.3 | **只用于 Fig. 2(b)**（采样器、算符、SR 驱动）；Fig. 2(a) 不依赖 NetKet |
 
-## 核心文件
+## 目录与核心文件
+
+- `ground_state/`：基态的全部脚本（训练、VMC、画图、自检、离线诊断），下表的文件都在这里。
+- `XAS/`：激发谱（Fig. 4）的脚本，公共模块（哈密顿量等）从 `ground_state/` 导入。`xas_ed.py` 为小体系 ED 基准谱。
+- 输出写到根目录的 `logs/`、`figures/`。
 
 | 文件 | 内容 |
 |---|---|
@@ -64,24 +68,24 @@ Python 3.12，双精度（`jax_enable_x64`）。本机使用的版本：
 **Fig. 2(a)**（参数依次为 seed、步数、$N_s$）：
 
 ```bash
-python main_training.py 0 1000 256
-python main_training.py 1 1000 512
-python main_training.py 0 1000 1024
+python ground_state/main_training.py 0 1000 256
+python ground_state/main_training.py 1 1000 512
+python ground_state/main_training.py 0 1000 1024
 ```
 
 - 输出 `logs/train_NS{Ns}_seed{seed}_{commit}.log / .npz`（同名已存在时加时间戳，不覆盖）。
-- `python plot_fig2a.py` 画图。叠加论文曲线时会从根目录的论文 PDF（`2408.13050v1主论文.pdf`）提取矢量曲线；找不到 PDF 时自动退回到只画论文末值。
+- `python ground_state/plot_fig2a.py` 画图。叠加论文曲线时会从根目录的论文 PDF（`2408.13050v1主论文.pdf`）提取矢量曲线；找不到 PDF 时自动退回到只画论文末值。
 
 **Fig. 2(b)**：
 
 ```bash
-python vmc_chain.py 0 1000 1024 hop=-1
+python ground_state/vmc_chain.py 0 1000 1024 hop=-1
 ```
 
 - `hop=-1` 把全部跃迁取负（等价于规范变换 $c_i \to (-1)^i c_i$，谱不变）；只是让第 0 轮的随机网络落在论文图框内，详见文件头。
-- 输出 `logs/vmc_NS{Ns}_seed{seed}_{commit}*.log / .npz`；`python plot_fig2b.py` 画图。
+- 输出 `logs/vmc_NS{Ns}_seed{seed}_{commit}*.log / .npz`；`python ground_state/plot_fig2b.py` 画图。
 
-**自检**：`python vit_complex.py`、`python diag_split.py`、`python golden_check.py`。
+**自检**：`python ground_state/vit_complex.py`、`python ground_state/diag_split.py`、`python ground_state/golden_check.py`。
 
 ## 读数约定
 

@@ -306,7 +306,7 @@ def unique_base_path(NS, seed, commit, name_tag=""):
     若同名的 .npz 或 .log 已存在,追加运行时间,保证不覆盖旧结果。
     """
     here = os.path.dirname(os.path.abspath(__file__))
-    log_dir = os.path.join(here, "logs")
+    log_dir = os.path.join(os.path.dirname(here), "logs")   # 脚本在 ground_state/ 下,logs/ 与 figures/ 在上一级(仓库根目录)
     os.makedirs(log_dir, exist_ok=True)
     base = os.path.join(log_dir, f"train_NS{NS}_seed{seed}_{commit}{name_tag}")
     if os.path.exists(base + ".npz") or os.path.exists(base + ".log"):

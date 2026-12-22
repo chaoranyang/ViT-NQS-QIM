@@ -60,7 +60,7 @@ NS_COLOR = {256: "#5B8FD0", 512: "#E8B84A", 1024: "#45A99A", 2048: "#9A86C2"}   
 SEED_STYLE = ["-", "--", ":", "-."]                             # seed 0, 1, 2, 3 的线型
 CHECK_ITERS = (50, 100, 200, 300, 500, 700, 999)                # 收敛行为对照表的轮次
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # 脚本在 ground_state/ 下,logs/ 与 figures/ 在上一级(仓库根目录)
 LOG_DIR = os.path.join(HERE, "logs")
 FIG_DIR = os.path.join(HERE, "figures")
 PAPER_PDF = os.path.join(HERE, "2408.13050v1主论文.pdf")
