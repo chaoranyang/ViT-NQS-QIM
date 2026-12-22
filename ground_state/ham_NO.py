@@ -251,7 +251,7 @@ def H_act_on(s):
     计算 NO 基下哈密顿量 H 作用于态 |s> 的结果。
 
     分两部分:
-        (A) 单粒子项:按 rules 跃迁(引擎与 ham_chain 相同);
+        (A) 非对角项:按 rules 作用 single / exchange / pair(引擎与 ham_chain 相同);
         (B) 对角项:Σ_s h_NO[s,s]·n_s + Kanamori(四体,杂质位)。
 
     返回 dict {s' : <s'|H|s>}(含对角项 s'=s)。
@@ -276,6 +276,47 @@ def H_act_on(s):
                 s_final = s_srcflip | (1 << dst)
                 sgndst = -1 if (count_one(s_srcflip, dst) % 2) else 1
                 add_result(s_final, coeff * sgnsrc * sgndst)
+
+        # ==================== (A-2) spin-flip(交换项,论文式 (S1) 的 −J 项) ====================
+        # 多轨道(No ≥ 2)才有这类规则;单轨道规则表里没有,Fig. 2 的结果不受影响。
+        # 物理:两个杂质轨道上的反平行自旋同时翻转,S=1 三重态靠它保持简并。
+        # 数值:四个算符从右到左逐个作用,每一步都在"当前"位串上数 JW 符号;
+        #       与 ham_chain 的同名分支逐行一致,只是 count_one 用本模块的 JW 掩码。
+        elif typ == 'exchange':
+            coeff, srcp, dstp, src, dst = rule[1:]
+            # 条件:srcp=1, dstp=0, src=1, dst=0
+            if (((s >> srcp) & 1) == 1 and ((s >> dstp) & 1) == 0 and
+                    ((s >> src) & 1) == 1 and ((s >> dst) & 1) == 0):
+                s1 = s & ~(1 << srcp)
+                sgn1 = -1 if (count_one(s, srcp) % 2) else 1
+                s2 = s1 | (1 << dstp)
+                sgn2 = -1 if (count_one(s1, dstp) % 2) else 1
+                s3 = s2 & ~(1 << src)
+                sgn3 = -1 if (count_one(s2, src) % 2) else 1
+                s_final = s3 | (1 << dst)
+                sgn4 = -1 if (count_one(s3, dst) % 2) else 1
+                add_result(s_final, coeff * sgn1 * sgn2 * sgn3 * sgn4)
+
+        # ==================== (A-3) pair-hopping(配对项,论文式 (S1) 的 +J 项) ====================
+        # 物理:一个杂质轨道上的 ↑↓ 电子对整体跳到另一个空的杂质轨道。
+        elif typ == 'pair':
+            coeff, src1, src2, dst1, dst2 = rule[1:]
+            # 条件:src1=1, src2=1, dst1=0, dst2=0
+            if (((s >> src1) & 1) == 1 and ((s >> src2) & 1) == 1 and
+                    ((s >> dst1) & 1) == 0 and ((s >> dst2) & 1) == 0):
+                s1 = s & ~(1 << src1)
+                sgn1 = -1 if (count_one(s, src1) % 2) else 1
+                s2 = s1 & ~(1 << src2)
+                sgn2 = -1 if (count_one(s1, src2) % 2) else 1
+                s3 = s2 | (1 << dst1)
+                sgn3 = -1 if (count_one(s2, dst1) % 2) else 1
+                s_final = s3 | (1 << dst2)
+                sgn4 = -1 if (count_one(s3, dst2) % 2) else 1
+                add_result(s_final, coeff * sgn1 * sgn2 * sgn3 * sgn4)
+
+        else:
+            # 以前未识别的规则会被静默跳过,多轨道能量因此算错;现在直接报错。
+            raise ValueError(f"H_act_on 不认识的规则类型: {typ!r}")
 
     # ==================== (B-1) 单粒子对角项:h_NO[s,s]·n_s ====================
     locn = 0.0
