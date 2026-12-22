@@ -20,10 +20,11 @@ xas_ed.py —— Fig. 4 步骤 1:小体系 X 射线吸收谱(XAS)的 ED 基准
       两份独立代码互相印证;
     - 位号约定与 ham_NO 相同:bit = l + (2m+σ)(Nb+1),σ = 0 为 ↓、1 为 ↑,l = 0 是杂质;
       JW 顺序 = 位号顺序。
-    - 论文的 Nb 是每个 spin-orbital 的总格点数(含杂质),代码的 Nb 只数浴:论文 Nb = 6 ↔ 代码 Nb = 5。
+    - Nb 只数浴格点:Nb = 5,每个 spin-orbital 共 6 个格点(论文图注写 Nb = 6,是把杂质也数进去的笔误)。
 
 运行:VS Code 里直接点运行(先自检,再算目标体系并出图;约 1.5 分钟)。
-输出:figures/xas_ed_Nb6.npz / .png(已存在时自动加时间后缀,不覆盖)。
+输出:figures/xas_ed_Nb5.npz / .png(已存在时自动加时间后缀,不覆盖)。
+      2026-12-22 的结果存成了旧文件名 xas_ed_Nb6.npz,内容就是 Nb = 5,xas_restricted.py 读的是它。
 """
 
 import itertools
@@ -40,7 +41,7 @@ sys.path.insert(0, os.path.join(ROOT, "impurity"))                      # 参数
 
 # ============ Fig. 4 参数(能量单位 D = 1) ============
 NO_ORB = 2
-NB = 5                                   # 浴格点数(论文写 Nb = 6,含杂质)
+NB = 5                                   # 浴格点数(不含杂质)
 T = V = 0.5                              # 半椭圆浴,D = 2t
 U = 1.6                                  # 论文:U = 1.60D
 J = 0.25 * U                             # 论文:J = 0.25U
@@ -342,7 +343,7 @@ def find_peaks(x, y):
 
 
 def main():
-    print(f"== 目标体系:No = {NO_ORB}, Nb = {NB}(论文记 {NB + 1}), U = {U}, J = {J}, U_c = {UC}, "
+    print(f"== 目标体系:No = {NO_ORB}, Nb = {NB}, U = {U}, J = {J}, U_c = {UC}, "
           f"Γ = {GAMMA}, μ = {MU} ==")
     nsite, half = NB + 1, NO_ORB * (NB + 1) // 2
     h_chain = chain_h1(NB, MU, T, V)
@@ -384,7 +385,7 @@ def main():
     print("权重最大的 8 个末态(ω_n/D, 权重):", [(round(float(p[i]), 3), round(float(wt[i]), 4)) for i in top])
 
     os.makedirs(os.path.join(ROOT, "figures"), exist_ok=True)
-    out = free_path(os.path.join(ROOT, "figures", "xas_ed_Nb6.npz"))
+    out = free_path(os.path.join(ROOT, "figures", "xas_ed_Nb5.npz"))
     np.savez(out, omega=OMEGA, I=I, E0=E0, poles=p, weights=wt, No=NO_ORB, Nb_code=NB,
              U=U, J=J, Uc=UC, Gamma=GAMMA, mu=MU)
 
@@ -395,7 +396,7 @@ def main():
     ax.plot(OMEGA, I, lw=2, label="ED (this work)")
     ax.vlines(p, 0, wt, color="0.6", lw=1, label="pole weights (no broadening)")
     ax.set(xlabel=r"$\omega/D$", ylabel=r"$I_\alpha(\omega)\cdot D$", xlim=(OMEGA[0], OMEGA[-1]),
-           title=r"XAS, two-orbital half-filled, $N_b=6$ (paper convention)")
+           title=r"XAS, two-orbital half-filled, $N_b=5$ bath sites")
     ax.set_ylim(bottom=0)
     ax.legend()
     fig.tight_layout()
