@@ -42,7 +42,7 @@ Python 3.12，双精度（`jax_enable_x64`）。本机使用的版本：
 
 - `impurity/`：公共物理模块，与求解方法无关：参数、哈密顿量、NO 变换、小体系 ED 与检验。下表中的 `hyperpara.py`、`ham_NO.py`、`NO_hf.py`、`ham_chain.py`、`ed_reference.py`、`golden_check.py` 在这里。
 - `ground_state/`：基态的求解（网络、训练、VMC、画图、离线诊断）。下表其余文件在这里。
-- `XAS/`：激发谱（Fig. 4）的脚本，`xas_ed.py` 为小体系 ED 基准谱，`xas_restricted.py` 为受限激发空间的谱（用 ED 基态）。
+- `XAS/`：激发谱（Fig. 4）的脚本，`xas_ed.py` 为小体系 ED 基准谱，`xas_restricted.py` 为按论文式 (7) 字面构造的受限激发空间的谱，`xas_cluster.py` 为 cluster 内精确求解的谱（两者都用 ED 基态）。
 - `ground_state/` 和 `XAS/` 的脚本在开头把 `impurity/` 加进 `sys.path`，再直接 `import`。
 - 输出写到根目录的 `logs/`、`figures/`。
 
