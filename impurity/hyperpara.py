@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass
 
 @dataclass(frozen=True)
@@ -34,8 +35,23 @@ class Train:
     diag_shift_final: float = 5e-5  # SR 正则化对角位移的最终值
 
 
+# ====================================================================
+# 模型表:一个名字 = 一套物理参数 + 参考能量
+# ====================================================================
+# 选择方式:环境变量 QIM_MODEL(本模块 import 时读取),不设时为 aim1,即 Fig. 2 的单轨道模型,与之前完全相同。
+# main_training.py 的 model= 开关在 import 本模块之前写入它(做法同 JW_ORDER、NO_GAUGE)。
+# 双轨道参数(论文 Fig. 4 图注):U = 1.6D,J = 0.25U;μ 由半满推出,= −(3U − 5J)/2 = −1.4D(XAS/xas_ed.py 已用 ED 核对)。
+# E_REF 只用于打印相对误差和误差分解,不进入训练;没有参考能量时为 nan,相对误差也随之为 nan。
+MODELS = {
+    "aim1":     (Physics(), -25.761016092729),                                  # Fig. 2:单轨道 Nb = 39,DMRG
+    "xas2nb5":  (Physics(No=2, Nb=5, U=1.6, J=0.4, mu=-1.4), -8.6387976877),     # Fig. 4(a)–(d):双轨道 Nb = 5,ED
+    "xas2nb39": (Physics(No=2, Nb=39, U=1.6, J=0.4, mu=-1.4), float("nan")),    # Fig. 4(e)–(h):双轨道 Nb = 39,无参考能量
+}
+MODEL = os.environ.get("QIM_MODEL", "aim1") or "aim1"
+assert MODEL in MODELS, f"QIM_MODEL 只能是 {tuple(MODELS)},收到 {MODEL!r}"
+
 # 实例:其他文件 import 这三个
-physics = Physics()
+physics, E_REF = MODELS[MODEL]
 net = Net()
 train = Train()
 

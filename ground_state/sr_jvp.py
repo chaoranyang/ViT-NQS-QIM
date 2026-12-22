@@ -308,6 +308,10 @@ from ham_NO import H_act_on               # 矩阵元与邻居查询(CPU 侧)
 # ====================================================================
 # 第 1 部分:预编译微分算子容器 SrOps
 # ====================================================================
+JAC_ONE_SHOT = 1024      # 雅可比一次算完的最大 NS
+JAC_CHUNK = 512          # 超过时每批的构型数
+
+
 class SrOps:
     """
     预编译微分算子容器。
@@ -354,6 +358,14 @@ class SrOps:
 
         # 按样本 vmap:(NS, 2, P)。等效于 NetKet 的 vmap_chunked(jacobian)。
         self.o_batch = jax.jit(jax.vmap(_sample_jac, in_axes=(None, 0)))
+        # NS 超过 JAC_ONE_SHOT 时分批算:NS = 2048 一次算完要 1.29 GB 的连续显存,4 GB 的显卡放不下。
+        # 各样本的雅可比互相独立,分批只影响显存;NS ≤ 1024 走原路径,Fig. 2 的结果逐位不变。
+        def _jacobian(vec, x):
+            if x.shape[0] <= JAC_ONE_SHOT:
+                return np.asarray(self.o_batch(vec, x))
+            return np.concatenate([np.asarray(self.o_batch(vec, x[i:i + JAC_CHUNK]))
+                                   for i in range(0, x.shape[0], JAC_CHUNK)])
+        self.jacobian = _jacobian
 
         def _cg_solve(O, f, lam, x0):
             # NetKet 同款:jax cg 默认容差(tol=1e-5,atol=0)+ x0 由调用方给(默认冷启动 0)。
@@ -696,7 +708,7 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None, value
 
     # ---- 3. 物化 O:逐样本 jacrev,一次 vmap ----
     with timers.scope("jacob"):
-        O = np.asarray(ops.o_batch(vec, x_S))     # (NS, 2, P) float64
+        O = ops.jacobian(vec, x_S)                # (NS, 2, P) float64;NS > 1024 时分批
 
     # ---- 4. 中心化 + √p 缩放(NetKet center=True, _sqrt_rescale=True)----
     with timers.scope("geom"):

@@ -141,7 +141,9 @@ def ini_config_BFS(NS=None):
 # 窗口大小:每条链放开的格点数 k(不是作者给出的配置,故不放进 hyperpara.py)。
 # 离线测量(s0_window.py,调试日志第 2 节):k = 4 时 top-256 / 512 / 1024 的 T₁ 为 BFS 的 0.90 / 0.85 / 1.00 倍,
 # 窗口自身的能量下限 E_W − E_REF = 2.42e-5;k ≤ 3 时窗口下限过高或维数不足。
-K_WINDOW = 4
+# 多轨道(Fig. 4 的双轨道)取 k = 1:双轨道 k = 4 的窗口约 3e10 维,做不了;k = 1 有 4900 维,够选 2048 个,
+# 而且 Nb = 5 和 Nb = 39 可以用同一个协议(Nb = 5 时 k = 2 已是整个体系,等于直接给出精确基态)。论文没有写 k。
+K_WINDOW = 4 if No == 1 else 1
 
 
 def window_sites(k):
@@ -161,19 +163,20 @@ def window_sites(k):
 
 @lru_cache(maxsize=None)
 def _depth_bits():
-    """excitation_depth 用的位掩码(只算一次):_V[σ][j-1] = v_j 的位,_D[σ][j-1] = d_j 的位。"""
+    """excitation_depth 用的位掩码(只算一次):_V[块][j-1] = v_j 的位,_D[块][j-1] = d_j 的位。"""
     from ham_NO import NV, ND
-    V = tuple(tuple(1 << index(0, sigma, 1 + j) for j in range(1, NV + 1)) for sigma in (1, 0))
-    D = tuple(tuple(1 << index(0, sigma, NL + j) for j in range(1, ND + 1)) for sigma in (1, 0))
+    blocks = [(m, sigma) for m in range(No) for sigma in (1, 0)]       # 全部 2No 个自旋块;单轨道时就是原来的 ↑、↓ 两块
+    V = tuple(tuple(1 << index(m, sigma, 1 + j) for j in range(1, NV + 1)) for m, sigma in blocks)
+    D = tuple(tuple(1 << index(m, sigma, NL + j) for j in range(1, ND + 1)) for m, sigma in blocks)
     return V, D
 
 
 def excitation_depth(s):
     """
-    构型 s 的激发深度:两个自旋块中"v_j 空出 或 d_j 占据"的最大链格点编号 j;没有这类激发则为 0。
+    构型 s 的激发深度:全部 2No 个自旋块中"v_j 空出 或 d_j 占据"的最大链格点编号 j;没有这类激发则为 0。
     物理含义:参考占据是 v 链全满、d 链全空,深度 = 这个构型动到了离杂质多远的格点。
     depth ≤ k ⇔ s 落在窗口 k 内(冻结格点都保持参考占据);depth > K_WINDOW 即"窗口外构型"。
-    (reach_offline.py 与 diag_split.py 共用;单轨道写法,同 enumerate_window。)
+    (reach_offline.py 与 diag_split.py 共用。)
     """
     V, D = _depth_bits()
     depth = 0
@@ -190,9 +193,10 @@ def enumerate_window(k):
     枚举窗口内全部构型(大整数)。
     H 不翻转自旋、守恒每个自旋块的粒子数:参考构型每块 NL 个电子,冻结的 v 链占去 NV − k 个,
     故窗口内每块恰有 k + 1 个电子,窗口维数 = C(2+2k, k+1)^(2·No)
-    (单轨道:k = 1/2/3/4 → 36 / 400 / 4900 / 63504)。
+    (单轨道:k = 1/2/3/4 → 36 / 400 / 4900 / 63504)。多轨道的块电子数不守恒,见 _enumerate_window_multi。
     """
-    assert No == 1, "活性窗口按单轨道写(两个自旋块);多轨道需把自旋块循环扩展到 (m, sigma)"
+    if No > 1:
+        return _enumerate_window_multi(k)
     active, frozen_occ = window_sites(k)
     n_el = k + 1
     blocks = []                                          # blocks[i] = 一个自旋块全部可能的位串
@@ -208,6 +212,22 @@ def enumerate_window(k):
             pats.append(s)
         blocks.append(pats)
     return [a | b for a in blocks[0] for b in blocks[1]]
+
+
+def _enumerate_window_multi(k):
+    """
+    多轨道的窗口构型。与单轨道的区别:spin-flip 与 pair-hopping 会把电子在 (m, σ) 块之间搬动,
+    单个块的电子数不守恒,守恒的只有总的 N↑ 和 N↓。所以对每种自旋,把 No 个轨道的活性格点放在一起,
+    分配 No·(k+1) 个电子;窗口维数 = C(No·(2+2k), No·(k+1))²(双轨道 k = 1 / 2 → 4900 / 853776)。
+    """
+    active, frozen_occ = window_sites(k)
+    assert k <= NL - 1, f"窗口 k={k} 超过链长 {NL - 1}"
+    halves = []                                          # halves[i] = 一种自旋全部可能的位串
+    for sigma in (1, 0):
+        base = sum(1 << index(m, sigma, site) for m in range(No) for site in frozen_occ)
+        bits = [1 << index(m, sigma, site) for m in range(No) for site in active]
+        halves.append([base + sum(c) for c in itertools.combinations(bits, No * (k + 1))])
+    return [a | b for a in halves[0] for b in halves[1]]
 
 
 def project_H(cfgs):

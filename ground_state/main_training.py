@@ -136,6 +136,10 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
                                          精确算术下与 cg 逐步相同,λ 小时快约 30 倍;exact = 精确解(只作对照)。
                                          不与 SPRING、CG 热启动、第 8 个参数 grad 合用。文件名加 "-solvEig" / "-solvExact",
                                          npz 记 solver。推导与验证见 holistic/笔记/求解器开关.md。
+    python main_training.py 0 1000 2048 model=xas2nb5
+                                         物理模型(Fig. 4 阶段 4):model=xas2nb5 为双轨道半满 Nb = 5(参考能量 = ED),
+                                         xas2nb39 为双轨道 Nb = 39(无参考能量,rel 为 nan);参数见 hyperpara.MODELS。
+                                         不给时为 aim1(Fig. 2 的单轨道)。文件名加 "-xas2nb5" 等。
                                          形如 key=value 的参数(可写在任意位置,不占位置参数的序号):
                                          初始化 / 归一化读法覆盖(第 56 项读法扫描,交接文档 53- 第 7.8 节),
                                          键为 embed / ff(normal0.01 | lecun)、pos(位置编码标准差)、ln(complex | flax),
@@ -152,6 +156,9 @@ os.environ["JW_ORDER"] = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.sta
 # NO 轨道规范开关(第 90 项):gauge=G0(默认,现行)/ G1 / G2。同 jw=,ham_NO 在 import 时按环境变量
 # NO_GAUGE 把 h_NO 换成 D h_NO D,所以必须在 import 之前写入;不给时显式写 G0,避免残留的环境变量生效。
 os.environ["NO_GAUGE"] = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("gauge=")), "G0")
+# 物理模型开关(Fig. 4 阶段 4):model=aim1(默认,Fig. 2 的单轨道 Nb = 39)/ xas2nb5 / xas2nb39(双轨道)。
+# hyperpara 在 import 时按环境变量 QIM_MODEL 选参数,所以同样必须在 import 之前写入;不给时显式写 aim1。
+os.environ["QIM_MODEL"] = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("model=")), "aim1")
 import numpy as np
 import jax
 # x64 与 sr_jvp.py 一致,且在创建任何 jax 数组之前开启
@@ -164,7 +171,7 @@ import time
 import os, sys
 # 公共物理模块(参数、哈密顿量、NO 变换)在仓库根目录的 impurity/ 下,先加进搜索路径才能 import
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "impurity"))
-from hyperpara import physics, net, train, L, Np, NL
+from hyperpara import physics, net, train, L, Np, NL, E_REF, MODEL   # E_REF 随模型(aim1:DMRG;xas2nb5:ED;xas2nb39:无)
 from config import ini_config, encode_NO, K_WINDOW   # 构型初始化(活性窗口)与图片编码
 from config import _intlist_to_bits                  # 大整数构型 → (N, L) 位矩阵(只用于 S 快照存盘)
 from config import ini_config_grow, default_grow_m   # 第 76 项:逐层外扩小系统的 S0(开关 s0=grow)
@@ -183,8 +190,6 @@ def get_conn(s):
 
 No = physics.No
 Nb = physics.Nb
-E_REF = -25.761016092729
-#E_REF = -6.6758543768
 
 # ====================================================================
 # 运行参数(只属于主训练脚本,不是作者配置,故不放进 hyperpara.py)
@@ -328,6 +333,10 @@ assert JW_ORDER == _jw_arg, f"ham_NO 的 JW 序 {JW_ORDER} 与命令行 jw={_jw_
 _gauge_arg = _INIT_OVER.pop("gauge", "G0")
 NO_GAUGE = _ham_NO.GAUGE
 assert NO_GAUGE == _gauge_arg, f"ham_NO 的轨道规范 {NO_GAUGE} 与命令行 gauge={_gauge_arg} 不一致"
+# 物理模型(Fig. 4 阶段 4):同上,已在文件开头写进环境变量,这里取出并核对。
+_model_arg = _INIT_OVER.pop("model", "aim1")
+assert MODEL == _model_arg, f"hyperpara 的模型 {MODEL} 与命令行 model={_model_arg} 不一致"
+assert MODEL == "aim1" or S0_MODE == "window", "s0=grow 只写了单轨道"
 INIT_CFG = _vc.set_init_cfg(**_INIT_OVER)
 
 # 网络初始化种子:可从命令行传入,不传则为 0(VS Code 点运行即种子 0)
@@ -614,6 +623,8 @@ def run_training():
     # 续训但不冻结(第 9 个参数 free)用 "-res{起点}",与冻结的 "-frz{起点}" 区分
     name_tag = "-pre" if DO_PRETRAIN else (
         (f"-res{FREEZE_IT}" if RESUME_FREE else f"-frz{FREEZE_IT}") if FREEZE_SRC is not None else "")
+    if MODEL != "aim1":
+        name_tag = f"-{MODEL}" + name_tag     # Fig. 4 阶段 4:双轨道结果与 Fig. 2 的结果区分
     if LAM_SCALE != 1.0:
         name_tag += f"-lam{LAM_SCALE:g}"      # 如 "-frz300-lam0.01",与论文调度的结果区分
     if ELOC_MODE == "in":
@@ -665,6 +676,7 @@ def run_training():
     diag =SplitDiagnostics(NS, SEED, train.max_iter, N_ITER, E_REF, name_tag=name_tag,
                            readout=("E_S" if ELOC_MODE == "in" else "E_theta"))
     # ---- 本次运行生效的全部配置(写进 log 开头,便于事后核对,不必再靠 commit 号去查 hyperpara.py)----
+    print(f"[配置] 模型:    {MODEL},E_REF = {E_REF:.10f}")
     print(f"[配置] physics: No={physics.No}, Nb={physics.Nb}, t={physics.t}, U={physics.U}, "
           f"J={physics.J}, V={physics.V}, mu={physics.mu}")
     print(f"[配置] net:     d={net.d}, h={net.h}, Nl={net.Nl}")
@@ -849,6 +861,7 @@ def run_training():
             freeze_src=FREEZE_SRC or "", freeze_it=FREEZE_IT if FREEZE_IT is not None else -1,
             lam_scale=LAM_SCALE, eloc_mode=ELOC_MODE,   # 第 51、52 项的诊断开关
             resume_mode=RESUME_MODE,                    # 第 55 项:快照续训时 S 是否冻结
+            model=MODEL,                                # Fig. 4 阶段 4:物理模型(aim1 = Fig. 2 单轨道)
             init_cfg=_vc.init_cfg_to_str(),             # 第 56 项:初始化 / 归一化读法(JSON)
             sched_mode=SCHED_MODE,                      # 第 58 项:调度读法
             lam_T=LAM_T if LAM_T is not None else -1,   # 第 84 项:λ 调度长度(−1 = 与 lr 同为 max_iter 轮)

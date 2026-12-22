@@ -88,6 +88,8 @@ def select_files():
         if m is None:
             print(f"跳过无法识别文件名的文件:{p}")
             continue
+        if not FILES and "-xas2" in os.path.basename(p):
+            continue                       # Fig. 4 的双轨道结果不画进 Fig. 2(a)
         runs.append((p, int(m.group(1)), int(m.group(2)), m.group(3), m.group(4)))
     if not FILES:
         latest = max(runs, key=lambda r: os.path.getmtime(r[0]))   # 最近一次实验 = 修改时间最新的文件

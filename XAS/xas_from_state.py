@@ -128,8 +128,12 @@ def spectrum_from_table(occ, amp, HC, m, sigma):
         sub, Hc, dense = HC.sector(int(nu), int(nd))
         cols, e_col = np.unique(env_id[hit], return_inverse=True)
         rows, r_idx = np.unique(sub.find(code[hit]), return_inverse=True)
-        C = np.zeros((len(rows), len(cols)))
+        C = np.zeros((len(rows), len(cols)), dtype=amp.dtype)
         C[r_idx, e_col] = amp[hit]
+        if np.iscomplexobj(C):
+            # ViT 的振幅是复数。H'_C 实对称,所以 G 对称,c = a + ib 时交叉项相消:c†Gc = aᵀGa + bᵀGb,
+            # 实部、虚部各当一列即可;整体相位自动消掉。
+            C = np.hstack([C.real, C.imag])
         C = compress(C)
         if dense is not None:
             e, W = dense
@@ -248,6 +252,10 @@ def main():
            for n in NS_LIST}
     report("⑤ 4 个 α 的差别 ≤ 2 × 上界", all(sym[n] <= 2 * SCALE * bound[n] for n in NS_LIST),
            ",".join(f"{n}:{s:.1e}" for n, s in sym.items()))
+    phase = np.exp(0.7j)
+    err = [np.abs(spec(e + shift[L], w) - I[2048, L, 0, 1]).max() for L in (0, 1, 2)
+           for e, w in [spectrum_from_table(states[2048][0], states[2048][1] * phase, HC[L], 0, 1)]]
+    report("⑥ 振幅乘整体相位(复数输入)谱不变", max(err) < 1e-10, f"L_exc = 0–2,最大差 {max(err):.1e}")
     print(f"自检全部通过,用时 {time.time() - t0:.0f} s")
 
     print("\n== 截断误差(谱 × 1/2,与不截断的谱比较) ==")
