@@ -52,6 +52,9 @@ jax.config.update("jax_default_matmul_precision", "highest")
 import jax.numpy as jnp
 from flax import nnx
 
+import os, sys
+# 公共物理模块(参数、哈密顿量、NO 变换)在仓库根目录的 impurity/ 下,先加进搜索路径才能 import
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "impurity"))
 import vit_complex                                  # 注意:下面会 monkeypatch 它的 GELU
 from hyperpara import net, train, physics, Np, NL
 from config import ini_config, encode_NO

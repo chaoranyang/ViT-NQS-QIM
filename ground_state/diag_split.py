@@ -52,6 +52,9 @@ import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
+import os, sys
+# 公共物理模块(参数、哈密顿量、NO 变换)在仓库根目录的 impurity/ 下,先加进搜索路径才能 import
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "impurity"))
 from ham_NO import H_act_on, get_conn
 
 # 诊断频率(只属于诊断,不是作者配置,故不放进 hyperpara.py)

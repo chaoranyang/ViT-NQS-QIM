@@ -17,6 +17,9 @@ import jax
 jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 from flax import nnx
+import os, sys
+# 公共物理模块(参数、哈密顿量、NO 变换)在仓库根目录的 impurity/ 下,先加进搜索路径才能 import
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "impurity"))
 from hyperpara import net, Np, NL
 from config import encode_NO, _bits_to_intlist
 from ham_NO import get_conn

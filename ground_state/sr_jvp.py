@@ -68,6 +68,9 @@ from flax import nnx
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_matmul_precision", "highest")
 
+import os, sys
+# 公共物理模块(参数、哈密顿量、NO 变换)在仓库根目录的 impurity/ 下,先加进搜索路径才能 import
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "impurity"))
 from hyperpara import train as train_cfg   # 学习率/对角位移调度参数
 
 # CG 初值:False = 每步冷启动 x0 = 0(NetKet 默认的实际行为,第 44 项起);True = 用上一轮的解热启动(第 0–43 项)

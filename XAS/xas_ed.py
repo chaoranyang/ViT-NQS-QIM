@@ -36,7 +36,7 @@ from scipy.sparse import coo_matrix, diags
 from scipy.sparse.linalg import eigsh
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))      # 仓库根目录(figures/ 在这里)
-sys.path.insert(0, os.path.join(ROOT, "ground_state"))                  # 哈密顿量、NO 变换等公共模块在 ground_state/
+sys.path.insert(0, os.path.join(ROOT, "impurity"))                      # 参数、哈密顿量、NO 变换等公共物理模块在 impurity/
 
 # ============ Fig. 4 参数(能量单位 D = 1) ============
 NO_ORB = 2

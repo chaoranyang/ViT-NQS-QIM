@@ -40,8 +40,10 @@ Python 3.12，双精度（`jax_enable_x64`）。本机使用的版本：
 
 ## 目录与核心文件
 
-- `ground_state/`：基态的全部脚本（训练、VMC、画图、自检、离线诊断），下表的文件都在这里。
-- `XAS/`：激发谱（Fig. 4）的脚本，公共模块（哈密顿量等）从 `ground_state/` 导入。`xas_ed.py` 为小体系 ED 基准谱。
+- `impurity/`：公共物理模块，与求解方法无关：参数、哈密顿量、NO 变换、小体系 ED 与检验。下表中的 `hyperpara.py`、`ham_NO.py`、`NO_hf.py`、`ham_chain.py`、`ed_reference.py`、`golden_check.py` 在这里。
+- `ground_state/`：基态的求解（网络、训练、VMC、画图、离线诊断）。下表其余文件在这里。
+- `XAS/`：激发谱（Fig. 4）的脚本，`xas_ed.py` 为小体系 ED 基准谱。
+- `ground_state/` 和 `XAS/` 的脚本在开头把 `impurity/` 加进 `sys.path`，再直接 `import`。
 - 输出写到根目录的 `logs/`、`figures/`。
 
 | 文件 | 内容 |
@@ -85,7 +87,7 @@ python ground_state/vmc_chain.py 0 1000 1024 hop=-1
 - `hop=-1` 把全部跃迁取负（等价于规范变换 $c_i \to (-1)^i c_i$，谱不变）；只是让第 0 轮的随机网络落在论文图框内，详见文件头。
 - 输出 `logs/vmc_NS{Ns}_seed{seed}_{commit}*.log / .npz`；`python ground_state/plot_fig2b.py` 画图。
 
-**自检**：`python ground_state/vit_complex.py`、`python ground_state/diag_split.py`、`python ground_state/golden_check.py`。
+**自检**：`python ground_state/vit_complex.py`、`python ground_state/diag_split.py`、`python impurity/golden_check.py`。
 
 ## 读数约定
 

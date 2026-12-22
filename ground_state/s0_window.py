@@ -39,6 +39,9 @@ s0_window.py —— 离线测量:"活性窗口小体系对角化"构造的初始
 import time
 import numpy as np
 
+import os, sys
+# 公共物理模块(参数、哈密顿量、NO 变换)在仓库根目录的 impurity/ 下,先加进搜索路径才能 import
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "impurity"))
 from hyperpara import physics
 from config import ini_config_BFS, enumerate_window, project_H, lowest_eig
 

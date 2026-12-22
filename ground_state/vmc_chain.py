@@ -57,6 +57,9 @@ from flax import nnx
 import optax
 import netket as nk
 
+import os, sys
+# 公共物理模块(参数、哈密顿量、NO 变换)在仓库根目录的 impurity/ 下,先加进搜索路径才能 import
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "impurity"))
 import vit_complex
 from hyperpara import physics, net, train, Np, NL, L
 from sr_jvp import SrOps
