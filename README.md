@@ -42,7 +42,7 @@ Python 3.12，双精度（`jax_enable_x64`）。本机使用的版本：
 
 - `impurity/`：公共物理模块，与求解方法无关：参数、哈密顿量、NO 变换、小体系 ED 与检验。下表中的 `hyperpara.py`、`ham_NO.py`、`NO_hf.py`、`ham_chain.py`、`ed_reference.py`、`golden_check.py` 在这里。
 - `ground_state/`：基态的求解（网络、训练、VMC、画图、离线诊断）。下表其余文件在这里。
-- `XAS/`：激发谱（Fig. 4）的脚本，`xas_ed.py` 为小体系 ED 基准谱，`xas_restricted.py` 为按论文式 (7) 字面构造的受限激发空间的谱，`xas_cluster.py` 为 cluster 内精确求解的谱（两者都用 ED 基态），`xas_from_state.py` 只用子空间上的振幅算同样的谱（截断测试，供 ViT 基态使用），`xas_vit.py` 读双轨道 ViT 的训练结果算谱（Nb = 5），`xas_nb39.py` 算 Nb = 39 的谱。双轨道基态的训练命令为 `python ground_state/main_training.py 0 1000 2048 model=xas2nb5`（Nb = 39 改为 `model=xas2nb39`）。
+- `XAS/`：激发谱（Fig. 4）的脚本，`xas_ed.py` 为小体系 ED 基准谱，`xas_restricted.py` 为按论文式 (7) 字面构造的受限激发空间的谱，`xas_cluster.py` 为 cluster 内精确求解的谱（两者都用 ED 基态），`xas_from_state.py` 只用子空间上的振幅算同样的谱（截断测试，供 ViT 基态使用），`xas_vit.py` 读双轨道 ViT 的训练结果算谱（Nb = 5），`xas_nb39.py` 算 Nb = 39 的谱，`plot_fig4.py` 用已算好的谱画 (a)–(h) 总图。双轨道基态的训练命令为 `python ground_state/main_training.py 0 1000 2048 model=xas2nb5`（Nb = 39 改为 `model=xas2nb39`）。
 - `ground_state/` 和 `XAS/` 的脚本在开头把 `impurity/` 加进 `sys.path`，再直接 `import`。
 - 输出写到根目录的 `logs/`、`figures/`。
 
