@@ -138,7 +138,7 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
                                          npz 记 solver。推导与验证见 holistic/笔记/求解器开关.md。
     python main_training.py 0 1000 2048 model=xas2nb5
                                          物理模型(Fig. 4 阶段 4):model=xas2nb5 为双轨道半满 Nb = 5(参考能量 = ED),
-                                         xas2nb39 为双轨道 Nb = 39(无参考能量,rel 为 nan);参数见 hyperpara.MODELS。
+                                         xas2nb39 为双轨道 Nb = 39(参考能量为选态 CI 外推值);参数见 hyperpara.MODELS。
                                          不给时为 aim1(Fig. 2 的单轨道)。文件名加 "-xas2nb5" 等。
                                          形如 key=value 的参数(可写在任意位置,不占位置参数的序号):
                                          初始化 / 归一化读法覆盖(第 56 项读法扫描,交接文档 53- 第 7.8 节),
@@ -171,7 +171,7 @@ import time
 import os, sys
 # 公共物理模块(参数、哈密顿量、NO 变换)在仓库根目录的 impurity/ 下,先加进搜索路径才能 import
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "impurity"))
-from hyperpara import physics, net, train, L, Np, NL, E_REF, MODEL   # E_REF 随模型(aim1:DMRG;xas2nb5:ED;xas2nb39:无)
+from hyperpara import physics, net, train, L, Np, NL, E_REF, MODEL   # E_REF 随模型(aim1:DMRG;xas2nb5:ED;xas2nb39:选态 CI 外推)
 from config import ini_config, encode_NO, K_WINDOW   # 构型初始化(活性窗口)与图片编码
 from config import _intlist_to_bits                  # 大整数构型 → (N, L) 位矩阵(只用于 S 快照存盘)
 from config import ini_config_grow, default_grow_m   # 第 76 项:逐层外扩小系统的 S0(开关 s0=grow)

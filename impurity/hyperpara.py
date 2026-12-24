@@ -45,7 +45,9 @@ class Train:
 MODELS = {
     "aim1":     (Physics(), -25.761016092729),                                  # Fig. 2:单轨道 Nb = 39,DMRG
     "xas2nb5":  (Physics(No=2, Nb=5, U=1.6, J=0.4, mu=-1.4), -8.6387976877),     # Fig. 4(a)–(d):双轨道 Nb = 5,ED
-    "xas2nb39": (Physics(No=2, Nb=39, U=1.6, J=0.4, mu=-1.4), float("nan")),    # Fig. 4(e)–(h):双轨道 Nb = 39,无参考能量
+    # Fig. 4(e)–(h):双轨道 Nb = 39。参考能量不是 DMRG,是选态 CI(N = 2048…65536,PT2)外推值,不确定度约 1e-5(rel 2e-7);
+    # 严格变分上界为 −51.885006。来源见 holistic/XAS笔记/Fig4_阶段5.md §1。
+    "xas2nb39": (Physics(No=2, Nb=39, U=1.6, J=0.4, mu=-1.4), -51.88506),
 }
 MODEL = os.environ.get("QIM_MODEL", "aim1") or "aim1"
 assert MODEL in MODELS, f"QIM_MODEL 只能是 {tuple(MODELS)},收到 {MODEL!r}"
