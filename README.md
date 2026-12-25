@@ -4,8 +4,12 @@
 [![Status](https://img.shields.io/badge/status-incomplete-orange)]()
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 
-复现 arXiv:2408.13050（*Vision Transformer Neural Quantum States for Impurity Models*）的 Fig. 2：
-单轨道 Anderson 杂质模型（$N_b = 39$，natural orbital 表示），复数参数 ViT，子空间扩展 + SR。
+复现 arXiv:2408.13050（*Vision Transformer Neural Quantum States for Impurity Models*）的 Fig. 2 与 Fig. 4：
+
+- **Fig. 2**（基态能量）：单轨道 Anderson 杂质模型（$N_b = 39$，natural orbital 表示），复数参数 ViT，子空间扩展 + SR。
+- **Fig. 4**（X 射线吸收谱）：双轨道半满杂质模型（Kanamori 相互作用），先用同样的方法训练 ViT 基态，再由它计算谱。
+
+$N_b$ 是每个 spin-orbital 的浴格点数，不含杂质。
 
 ## 当前状态
 
@@ -26,6 +30,25 @@ Fig. 2(b) 设置的结果（seed 0）。网络、SR 与调度和 Fig. 2(a) 相�
 子图：第 999 轮子空间 $S$ 上的概率分布 $\mathcal{P}_\theta(s)$ 按名次排列，黑点为论文插图（$N_s = 2048$），灰线为精确基态。
 前 100 名三者重合，差别在尾部。
 
+**Fig. 4**（X 射线吸收谱）：八个面板都与论文的 ViT 曲线重合，均方根差（rms）≤ 0.005，没有逐面板拟合。
+
+![Fig. 4 (a)–(h) 的结果](docs/fig4_all.png)
+
+上排 $N_b = 5$，下排 $N_b = 39$；从左到右 cluster 的大小 $L_\mathrm{exc}$ 递增。橙虚线为我们的结果，蓝线为论文的 ViT 曲线，
+灰线为论文的参考谱（上排 ED，下排 MPS）。论文曲线由图数字化得到。$L_\mathrm{exc}$ 增大时，谱逐步收敛到参考谱。
+
+| $N_b = 5$ | (a) | (b) | (c) | (d) | $N_b = 39$ | (e) | (f) | (g) | (h) |
+|---|---|---|---|---|---|---|---|---|---|
+| $L_\mathrm{exc}$ | 0 | 1 | 2 | 3 | | 1 | 2 | 3 | 4 |
+| rms（与论文 ViT） | 0.0021 | 0.0014 | 0.0003 | 0.0030 | | 0.0047 | 0.0013 | 0.0014 | 0.0019 |
+
+- 基态：$N_l = 1$、$d = 32$、$N_s = 2048$、1000 步（论文写明的设置）。能量相对误差 $N_b = 5$ 为 4.7e-5（参考值为 ED），
+  $N_b = 39$ 为 4.5e-5（参考值为选态 CI 外推）。每个体系只有一个 seed 的结果；$N_b = 39$ 的 seed 0 在第 42 轮发散，图中为 seed 1。
+- 谱的算法与论文式 (7) 的字面不同：按字面构造受限激发空间，得到的谱与论文 (a)–(d) 不符。这里在 cluster 内精确求解末态哈密顿量，
+  去掉跨越 cluster 边界的 hopping，cluster 外冻结成常数。这个做法由论文曲线推断，论文没有写明。
+- 我们的谱统一乘 1/2 后与论文比较，这个因子的来源未知。
+- (e) 在主峰高度、$\omega/D \approx -4.2$ 和 $-3.6$ 到 $-2.8$ 处有小的系统性偏差，原因未明。
+
 ## 环境
 
 Python 3.12，双精度（`jax_enable_x64`）。本机使用的版本：
@@ -42,7 +65,7 @@ Python 3.12，双精度（`jax_enable_x64`）。本机使用的版本：
 
 - `impurity/`：公共物理模块，与求解方法无关：参数、哈密顿量、NO 变换、小体系 ED 与检验。下表中的 `hyperpara.py`、`ham_NO.py`、`NO_hf.py`、`ham_chain.py`、`ed_reference.py`、`golden_check.py` 在这里。
 - `ground_state/`：基态的求解（网络、训练、VMC、画图、离线诊断）。下表其余文件在这里。
-- `XAS/`：激发谱（Fig. 4）的脚本，`xas_ed.py` 为小体系 ED 基准谱，`xas_restricted.py` 为按论文式 (7) 字面构造的受限激发空间的谱，`xas_cluster.py` 为 cluster 内精确求解的谱（两者都用 ED 基态），`xas_from_state.py` 只用子空间上的振幅算同样的谱（截断测试，供 ViT 基态使用），`xas_vit.py` 读双轨道 ViT 的训练结果算谱（Nb = 5），`xas_nb39.py` 算 Nb = 39 的谱，`plot_fig4.py` 用已算好的谱画 (a)–(h) 总图。双轨道基态的训练命令为 `python ground_state/main_training.py 0 1000 2048 model=xas2nb5`（Nb = 39 改为 `model=xas2nb39`）。
+- `XAS/`：激发谱（Fig. 4）的脚本，`xas_ed.py` 为小体系 ED 基准谱，`xas_restricted.py` 为按论文式 (7) 字面构造的受限激发空间的谱，`xas_cluster.py` 为 cluster 内精确求解的谱（两者都用 ED 基态），`xas_from_state.py` 只用子空间上的振幅算同样的谱（截断测试，供 ViT 基态使用），`xas_vit.py` 读双轨道 ViT 的训练结果算谱（Nb = 5），`xas_nb39.py` 算 Nb = 39 的谱，`plot_fig4.py` 用已算好的谱画 (a)–(h) 总图。
 - `ground_state/` 和 `XAS/` 的脚本在开头把 `impurity/` 加进 `sys.path`，再直接 `import`。
 - 输出写到根目录的 `logs/`、`figures/`。
 
@@ -87,10 +110,27 @@ python ground_state/vmc_chain.py 0 1000 1024 hop=-1
 - `hop=-1` 把全部跃迁取负（等价于规范变换 $c_i \to (-1)^i c_i$，谱不变）；只是让第 0 轮的随机网络落在论文图框内，详见文件头。
 - 输出 `logs/vmc_NS{Ns}_seed{seed}_{commit}*.log / .npz`；`python ground_state/plot_fig2b.py` 画图。
 
+**Fig. 4**（先训练双轨道基态，再算谱，最后画图）：
+
+```bash
+python ground_state/main_training.py 0 1000 2048 model=xas2nb5
+python ground_state/main_training.py 1 1000 2048 model=xas2nb39
+python XAS/xas_ed.py
+python XAS/xas_cluster.py
+python XAS/xas_vit.py
+python XAS/xas_nb39.py
+python XAS/plot_fig4.py
+```
+
+- 两次训练在 4 GB 显存的笔记本显卡上分别约 5 小时和 8 小时；`xas_nb39.py` 约 45 分钟，几乎全花在 $L_\mathrm{exc} = 4$（最大扇区 1.47e8 维，不存矩阵）。
+- `xas_ed.py`、`xas_cluster.py` 提供 `xas_vit.py` 要用的 ED 基态和对照谱。`xas_ed.py` 输出 `figures/xas_ed_Nb5.npz`，而后面的脚本读旧文件名 `xas_ed_Nb6.npz`，需要先复制一份改名。
+- 与论文比较需要数字化曲线 `figures/paper_fig4_digitized.npz`，它没有随仓库提供。
+
 **自检**：`python ground_state/vit_complex.py`、`python ground_state/diag_split.py`、`python impurity/golden_check.py`。
 
 ## 读数约定
 
-- $\mathrm{rel} = |E - E_{\mathrm{REF}}| / |E_{\mathrm{REF}}|$，$E_{\mathrm{REF}} = -25.761016092729$（$N_b = 39$，DMRG，单独计算）。
+- $\mathrm{rel} = |E - E_{\mathrm{REF}}| / |E_{\mathrm{REF}}|$，$E_{\mathrm{REF}} = -25.761016092729$（单轨道 $N_b = 39$，DMRG，单独计算）。
+  双轨道的参考值：$N_b = 5$ 为 $-8.6387976877$（ED）；$N_b = 39$ 为 $-51.88506$（选态 CI 外推，单独计算，不确定度约 1e-5）。
 - log 中的 `E` 是论文 Eq. (S7) 的估计量：外层对截断后的子空间 $S$ 求和（按 $|\psi|^2$ 在 $S$ 内归一化），
   局部能量含 $S$ 外的邻居构型。
