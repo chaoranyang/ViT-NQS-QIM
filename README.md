@@ -63,27 +63,44 @@ Python 3.12，双精度（`jax_enable_x64`）。本机使用的版本：
 
 ## 目录与核心文件
 
-- `impurity/`：公共物理模块，与求解方法无关：参数、哈密顿量、NO 变换、小体系 ED 与检验。下表中的 `hyperpara.py`、`ham_NO.py`、`NO_hf.py`、`ham_chain.py`、`ed_reference.py`、`golden_check.py` 在这里。
-- `ground_state/`：基态的求解（网络、训练、VMC、画图、离线诊断）。下表其余文件在这里。
-- `XAS/`：激发谱（Fig. 4）的脚本，`xas_ed.py` 为小体系 ED 基准谱，`xas_restricted.py` 为按论文式 (7) 字面构造的受限激发空间的谱，`xas_cluster.py` 为 cluster 内精确求解的谱（两者都用 ED 基态），`xas_from_state.py` 只用子空间上的振幅算同样的谱（截断测试，供 ViT 基态使用），`xas_vit.py` 读双轨道 ViT 的训练结果算谱（Nb = 5），`xas_nb39.py` 算 Nb = 39 的谱，`plot_fig4.py` 用已算好的谱画 (a)–(h) 总图。
-- `ground_state/` 和 `XAS/` 的脚本在开头把 `impurity/` 加进 `sys.path`，再直接 `import`。
-- 输出写到根目录的 `logs/`、`figures/`。
+脚本分三个文件夹；`ground_state/` 和 `XAS/` 的脚本在开头把 `impurity/` 加进 `sys.path`，再直接 `import`。
+输出写到根目录的 `logs/`、`figures/`。
+
+**`impurity/`**：公共物理模块，与求解方法无关
 
 | 文件 | 内容 |
 |---|---|
-| `hyperpara.py` | 物理参数、网络结构、训练调度（全部取论文写明的值） |
-| `vit_complex.py` | 复数参数 ViT（patch 嵌入、Pre-LN、多头注意力、FFN、输出 $\sum\log\cosh$）；单独运行为自检 |
+| `hyperpara.py` | 物理参数（单轨道与两个双轨道模型）、网络结构、训练调度（全部取论文写明的值） |
 | `ham_NO.py`、`NO_hf.py` | NO 表示的哈密顿量（平均场密度矩阵定义 NO，Lanczos 建链）与非零矩阵元 |
 | `ham_chain.py` | 链几何的哈密顿量（Fig. 2(b)） |
+| `ed_reference.py`、`golden_check.py` | 小体系 ED 基准、NO 基检验 |
+
+**`ground_state/`**：基态（Fig. 2，以及 Fig. 4 用的双轨道基态）
+
+| 文件 | 内容 |
+|---|---|
+| `main_training.py` | 主程序：子空间扩展 → 截断 → SR，逐轮记录；Fig. 2(a) 与 Fig. 4 的基态都用它训练 |
+| `vit_complex.py` | 复数参数 ViT（patch 嵌入、Pre-LN、多头注意力、FFN、输出 $\sum\log\cosh$）；单独运行为自检 |
 | `config.py` | 初始子空间、构型到图片的编码 |
 | `sr_jvp.py` | 局部能量、力、QGT（JVP 实现）与 SR 求解，λ / lr 调度 |
-| `main_training.py` | Fig. 2(a) 主程序：子空间扩展 → 截断 → SR，逐轮记录 |
 | `diag_split.py` | 误差分解诊断（被主程序调用）；单独运行为自检 |
 | `vmc_chain.py` | Fig. 2(b)：NetKet 采样 + 我们的 ViT |
 | `plot_fig2a.py`、`plot_fig2b.py` | 画 Fig. 2(a)、2(b) |
-| `ed_reference.py`、`golden_check.py`、`check_precision.py` | 小体系 ED 基准、NO 基检验、双精度检查 |
+| `check_precision.py` | 双精度检查 |
 
-其余脚本是排查过程中的离线诊断（QGT 谱、对称性、可达性、监督拟合等），不参与训练。
+**`XAS/`**：X 射线吸收谱（Fig. 4）
+
+| 文件 | 内容 |
+|---|---|
+| `xas_ed.py` | 小体系（$N_b = 5$）的 ED 基态与完整空间的谱，作为基准 |
+| `xas_restricted.py` | 按论文式 (7) 字面构造受限激发空间的谱（ED 基态）；与论文 (a)–(d) 不符，保留作对照 |
+| `xas_cluster.py` | 现在采用的算法：cluster 内精确求解、外面冻结（ED 基态，$N_b = 5$） |
+| `xas_from_state.py` | 同一算法，只需要子空间 $S$ 上的构型和振幅；单独运行为 $N_s$ 截断测试 |
+| `xas_vit.py` | 由 ViT 基态算 $N_b = 5$ 的谱，(a)–(d) |
+| `xas_nb39.py` | 由 ViT 基态算 $N_b = 39$ 的谱，(e)–(h)；大扇区不存矩阵 |
+| `plot_fig4.py` | 用已算好的谱画 (a)–(h) 总图 |
+
+`ground_state/` 的其余脚本是排查过程中的离线诊断（QGT 谱、对称性、可达性、监督拟合等），不参与训练。
 `调试日志.md` 记录了每一项改动与实验的结果。
 
 ## 运行
