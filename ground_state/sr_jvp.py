@@ -122,6 +122,49 @@ FORCE_COEF = 2.0
 # 由 main_training.py 的命令行覆盖 sched=... 设置;默认 "linear" 时数值与之前逐位相同。
 SCHED_MODE = "linear"
 _SCHED_MODES = ("linear", "geo_lam", "geo")
+# 第 112 项:lr 与 λ 在前几百轮内一起走完、之后保持终值。写法 sched=<名字><整数>,整数的含义因名字而异:
+#   "bothT"  = optax.linear_schedule(0.1, 1e-3, T) 与 linear_schedule(0.1, 5e-5, T):lr、λ 同时在 T 轮线性降完;
+#   "wcosN"  = optax.warmup_cosine_decay_schedule,warmup_steps = N、decay_steps = 400 − N(总长,含前 N 轮):
+#              lr 0.1 → 0.05 → 0.01,λ 0.05 → 0.01 → 1e-4;前 N 轮线性,之后余弦。N 须 < 200,否则余弦段长度 ≤ 0;
+#   "wcnsN"  = 同 wcosN,但 λ 的终值随子空间大小变:max(5e-3 / (NS/256), 5e-4),
+#              256 / 512 / 1024 为 5e-3 / 2.5e-3 / 1.25e-3。NS 由 main_training.py 写入 SCHED_NS;
+#   "riseN"  = 同一函数,总长 200 + N:lr 0 → 0.1 → 1e-3,λ 1e-6 → 1e-3 → 5e-5(先升后降的 warm up)。
+# 物理作用:软方向(σ² ≪ λ)的步长 ∝ lr/λ,刚方向(σ² ≫ λ)的步长 ∝ lr。两者一起降时 lr/λ 不会像
+#   只降 λ(第 84 项)那样涨到约 1600,λ 落地时的冲击小得多;lr 落到终值后刚方向几乎冻住。
+_SCHED_JOINT = {"both": None,
+                "wcos": ((0.1, 0.05, 0.01), (0.05, 0.01, 1e-4)),
+                "wcns": ((0.1, 0.05, 0.01), (0.05, 0.01, None)),      # None:终值由 SCHED_NS 决定
+                "rise": ((0.0, 0.1, 1e-3), (1e-6, 1e-3, 5e-5))}
+SCHED_NS = None          # 只有 "wcnsN" 用到
+
+
+def parse_joint_sched(mode):
+    """把 "both200" 之类拆成 (名字, 整数);不是第 112 项的写法时返回 None。"""
+    name, num = mode[:4], mode[4:]
+    if name not in _SCHED_JOINT or not num.isdigit() or int(num) == 0:
+        return None
+    if name in ("wcos", "wcns") and int(num) >= 200:
+        return None                      # 余弦段长度 400 − 2N ≤ 0,optax 会报错
+    return name, int(num)
+
+
+def _joint_schedule(name, n, it):
+    """第 112 项的 (lr, λ)。逐式照抄 optax 的 linear_schedule / warmup_cosine_decay_schedule(exponent = 1)。"""
+    if name == "both":
+        prog = min(it / n, 1.0)
+        return (train_cfg.lr_init + (train_cfg.lr_final - train_cfg.lr_init) * prog,
+                train_cfg.diag_shift_init + (train_cfg.diag_shift_final - train_cfg.diag_shift_init) * prog)
+    n_cos = (400 - 2 * n) if name in ("wcos", "wcns") else 200      # 余弦段轮数 = 总长 − 前 n 轮
+    out = []
+    for v0, v_peak, v_end in _SCHED_JOINT[name]:
+        if v_end is None:
+            v_end = max(5e-3 / (SCHED_NS / 256), 5e-4)
+        if it < n:
+            out.append(v0 + (v_peak - v0) * it / n)
+        else:
+            c = 0.5 * (1.0 + np.cos(np.pi * min(it - n, n_cos) / n_cos))
+            out.append(v_end + (v_peak - v_end) * c)
+    return tuple(out)
 # λ 调度长度读法(第 84 项):原文 lr 一句写明步数 "optimized over 1000 steps with a linearly decreasing learning rate
 # from 10⁻¹ to 10⁻³",λ 一句 "A linearly decreasing diagonal shift ... starting at 10⁻¹ and reducing to 5 × 10⁻⁵"
 # 只给形状和端点、没给步数。NetKet 里 lr(优化器)与 λ(SR 的 diag_shift)是两个独立的调度对象,
@@ -246,6 +289,9 @@ def lam_drop_factor(it):
 
 def schedule(it):
     """返回第 it 轮的 (lr, λ)(λ 尚未乘 LAM_SCALE)。按 SCHED_MODE 选线性或几何插值,端点都是论文值。"""
+    joint = parse_joint_sched(SCHED_MODE)
+    if joint is not None:                # 第 112 项:lr、λ 一起提前走完
+        return _joint_schedule(*joint, it)
     progress = it / max(train_cfg.max_iter - 1, 1)
     lr_lin = train_cfg.lr_init + (train_cfg.lr_final - train_cfg.lr_init) * progress
     lam_lin = train_cfg.diag_shift_init + (train_cfg.diag_shift_final - train_cfg.diag_shift_init) * progress

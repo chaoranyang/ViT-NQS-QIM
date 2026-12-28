@@ -73,6 +73,9 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
     python main_training.py 0 1000 1024 0 sched=geo_lam
                                          调度读法(第 58 项):sched=geo_lam 为 λ 几何插值、lr 线性;sched=geo 为两者都几何;
                                          不给时线性(论文字面)。文件名加 "-schedGeoLam" / "-schedGeo"。
+    python main_training.py 0 1000 1024 0 sched=both200
+                                         lr 与 λ 一起在前 200 轮线性降完、之后保持(第 112 项);另有 sched=wcos100、
+                                         sched=rise50,含义见 sr_jvp._SCHED_JOINT 的注释。文件名加 "-sched_both200" 等。
     python main_training.py 0 1000 1024 0 sr_w=uniform
                                          SR 求和权重(第 73 项):S 矩阵与力向量对 S 等权(默认 sr_w=p 为 P_θ 加权);
                                          截断与能量读数不变。文件名加 "-srwUnif"。
@@ -204,7 +207,8 @@ sys.argv = [sys.argv[0]] + _pos_argv
 # 不给时 SCHED_MODE = "linear",与之前逐位相同。
 import sr_jvp as _sr_mod
 SCHED_MODE = _INIT_OVER.pop("sched", "linear")
-assert SCHED_MODE in _sr_mod._SCHED_MODES, f"sched 只能是 {_sr_mod._SCHED_MODES},收到 {SCHED_MODE!r}"
+assert SCHED_MODE in _sr_mod._SCHED_MODES or _sr_mod.parse_joint_sched(SCHED_MODE) is not None, \
+    f"sched 只能是 {_sr_mod._SCHED_MODES} 或 both<T> / wcos<N> / wcns<N>(N < 200)/ rise<N>,收到 {SCHED_MODE!r}"
 _sr_mod.SCHED_MODE = SCHED_MODE
 # λ 调度长度覆盖(第 84 项):lamT=T 时 λ 在前 T 轮线性降到终值 5e-5、之后保持;lr 仍按 max_iter 轮线性。
 # 不给时 LAM_T = None,与之前逐位相同。读法与依据见 sr_jvp.LAM_T 的注释。
@@ -347,6 +351,7 @@ N_ITER = min(int(sys.argv[2]), train.max_iter) if len(sys.argv) > 2 else train.m
 # 正式训练的子空间大小:可从命令行第 3 个参数传入(如 512、1024),不传则用 hyperpara 的 train.NS。
 # 论文 Fig. 2(a) 的三个 NS 是同一套配置下的三次运行,所以 NS 当作运行参数(和 SEED 一样),hyperpara.py 不改。
 NS = int(sys.argv[3]) if len(sys.argv) > 3 else train.NS
+_sr_mod.SCHED_NS = NS                         # 第 112 项 sched=wcns<N>:λ 终值随 NS 变,其他调度不用
 NS_FROM_CLI = len(sys.argv) > 3            # 只用于打印配置时标注来源
 # 第 76 项:外扩 S0 的每深度保底名额(依赖 NS,所以放在 NS 之后);window 模式记 -1
 S0_M = ((int(_S0_M_ARG) if _S0_M_ARG is not None else default_grow_m(NS))
@@ -633,7 +638,7 @@ def run_training():
         name_tag += "-egrad"                  # 第 103 项:力 = 含 leak 的 E_θ 的精确梯度(读法 C)
     name_tag += _vc.init_cfg_tag()            # 非默认读法(第 56 项),如 "-iEmbLecun";默认时为空
     if SCHED_MODE != "linear":
-        name_tag += {"geo_lam": "-schedGeoLam", "geo": "-schedGeo"}[SCHED_MODE]   # 第 58 项:调度读法
+        name_tag += {"geo_lam": "-schedGeoLam", "geo": "-schedGeo"}.get(SCHED_MODE, f"-sched_{SCHED_MODE}")   # 第 58、112 项:调度读法
     if LAM_T is not None:
         name_tag += f"-lamT{LAM_T}"           # 第 84 项:λ 只在前 LAM_T 轮内降完
     if LAM_CAP is not None:
@@ -733,7 +738,7 @@ def run_training():
               f"(第 95 项,工程演示,非论文协议)"
               + "".join(f";第 {t} 轮 λ={_sr.schedule(t)[1] * _sr.LAM_SCALE:.2e}" for t in (0, 100, 125, 150, 300, 399)))
     print(f"[配置] 调度:    {_sr.SCHED_MODE}" + {"linear": "(lr、λ 都线性插值,默认)",
-          "geo_lam": "(λ 几何插值、lr 线性,第 58 项读法)", "geo": "(lr、λ 都几何插值,第 58 项读法)"}[_sr.SCHED_MODE]
+          "geo_lam": "(λ 几何插值、lr 线性,第 58 项读法)", "geo": "(lr、λ 都几何插值,第 58 项读法)"}.get(_sr.SCHED_MODE, "(lr、λ 一起提前走完后保持,第 112 项)")
           + (f";λ 只在前 {_sr.LAM_T} 轮线性降到终值、之后保持,lr 仍 {train.max_iter} 轮(第 84 项读法)"
              if _sr.LAM_T is not None else "")
           + (f";每步相对降幅封顶 κ = {_sr.LAM_CAP:g}、落到终值后保持(第 86 项,工程演示 / 拟合,非论文协议)"
@@ -741,7 +746,8 @@ def run_training():
           + (f";λ = max(λ₀·bᵗ, λ_min),b = {_sr.LAM_B:g}(引文 [10] 原式,第 85 项读法),lr 仍 {train.max_iter} 轮线性"
              if _sr.LAM_B is not None else "")
           + "".join(f";第 {t} 轮 lr={_sr.schedule(t)[0]:.2e} λ={_sr.schedule(t)[1]:.2e}"
-                    for t in ((0, 25, 50, 75, 100, 150, 200, 300, train.max_iter - 1) if _sr.LAM_B is not None
+                    for t in ((0, 25, 50, 75, 100, 150, 200, 300, train.max_iter - 1)
+                              if _sr.LAM_B is not None or _sr.parse_joint_sched(_sr.SCHED_MODE) is not None
                               else (0, 300, 700, train.max_iter - 1) if _sr.LAM_T is None
                               else (0, 100, 150, 180, 190, 200, 220, 250, 270, 284, 300, 999) if _sr.LAM_CAP is not None
                               else (0, 100, _sr.LAM_T - 1, _sr.LAM_T, 300, 700, train.max_iter - 1))))
