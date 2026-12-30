@@ -129,6 +129,8 @@ _SCHED_MODES = ("linear", "geo_lam", "geo")
 #   "wcnsN"  = 同 wcosN,但 λ 的终值随子空间大小变:max(5e-3 / (NS/256), 5e-4),
 #              256 / 512 / 1024 为 5e-3 / 2.5e-3 / 1.25e-3。NS 由 main_training.py 写入 SCHED_NS;
 #   "riseN"  = 同一函数,总长 200 + N:lr 0 → 0.1 → 1e-3,λ 1e-6 → 1e-3 → 5e-5(先升后降的 warm up)。
+#   "lrlin_<λ写法>"(如 lrlin_wcns150):λ 取后一半写法的 λ,lr 换回论文的 max_iter 轮线性 0.1 → 1e-3。
+#              数值作用:只让 λ 提前到终值,lr 仍有 1000 轮可用,后期不会过早冻住。
 # 物理作用:软方向(σ² ≪ λ)的步长 ∝ lr/λ,刚方向(σ² ≫ λ)的步长 ∝ lr。两者一起降时 lr/λ 不会像
 #   只降 λ(第 84 项)那样涨到约 1600,λ 落地时的冲击小得多;lr 落到终值后刚方向几乎冻住。
 _SCHED_JOINT = {"both": None,
@@ -139,7 +141,12 @@ SCHED_NS = None          # 只有 "wcnsN" 用到
 
 
 def parse_joint_sched(mode):
-    """把 "both200" 之类拆成 (名字, 整数);不是第 112 项的写法时返回 None。"""
+    """把 "both200" 之类拆成 (名字, 整数);不是第 112 项的写法时返回 None。
+    "lrlin_wcns150" 返回 ("lrlin", "wcns150"):第二项是 λ 用的写法,由 _joint_schedule 再拆一次。"""
+    if mode.startswith("lrlin_"):
+        lam_mode = mode[len("lrlin_"):]
+        ok = not lam_mode.startswith("lrlin_") and parse_joint_sched(lam_mode) is not None
+        return ("lrlin", lam_mode) if ok else None
     name, num = mode[:4], mode[4:]
     if name not in _SCHED_JOINT or not num.isdigit() or int(num) == 0:
         return None
@@ -150,6 +157,9 @@ def parse_joint_sched(mode):
 
 def _joint_schedule(name, n, it):
     """第 112 项的 (lr, λ)。逐式照抄 optax 的 linear_schedule / warmup_cosine_decay_schedule(exponent = 1)。"""
+    if name == "lrlin":                  # lr:论文的 max_iter 轮线性;λ:n(如 "wcns150")那种写法的 λ
+        lr = train_cfg.lr_init + (train_cfg.lr_final - train_cfg.lr_init) * it / (train_cfg.max_iter - 1)
+        return lr, _joint_schedule(*parse_joint_sched(n), it)[1]
     if name == "both":
         prog = min(it / n, 1.0)
         return (train_cfg.lr_init + (train_cfg.lr_final - train_cfg.lr_init) * prog,

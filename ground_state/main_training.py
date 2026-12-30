@@ -76,6 +76,11 @@ main_training.py —— 子空间扩展 + ViT 前向 + 截断 + SR 更新的主�
     python main_training.py 0 1000 1024 0 sched=both200
                                          lr 与 λ 一起在前 200 轮线性降完、之后保持(第 112 项);另有 sched=wcos100、
                                          sched=rise50,含义见 sr_jvp._SCHED_JOINT 的注释。文件名加 "-sched_both200" 等。
+    python main_training.py 0 1000 1024 0 sched=lrlin_wcns150 softmax=abs solver=cg_eig
+                                         目前最稳的一套基态设置(第 112 项):lr 按论文 1000 轮线性,λ 第 0–150 轮 0.05 → 0.01、
+                                         150–250 轮余弦降到 5e-3 / (NS/256)、之后保持;softmax=abs 把注意力分母换成 Σ|e^s|
+                                         (恒正,不会相消),文件名加 "-iSmaxAbs"。三个 NS、三个 seed 都没有发散。
+                                         λ 的写法、150 轮和分母写法都不是论文写明的。
     python main_training.py 0 1000 1024 0 sr_w=uniform
                                          SR 求和权重(第 73 项):S 矩阵与力向量对 S 等权(默认 sr_w=p 为 P_θ 加权);
                                          截断与能量读数不变。文件名加 "-srwUnif"。
@@ -208,7 +213,7 @@ sys.argv = [sys.argv[0]] + _pos_argv
 import sr_jvp as _sr_mod
 SCHED_MODE = _INIT_OVER.pop("sched", "linear")
 assert SCHED_MODE in _sr_mod._SCHED_MODES or _sr_mod.parse_joint_sched(SCHED_MODE) is not None, \
-    f"sched 只能是 {_sr_mod._SCHED_MODES} 或 both<T> / wcos<N> / wcns<N>(N < 200)/ rise<N>,收到 {SCHED_MODE!r}"
+    f"sched 只能是 {_sr_mod._SCHED_MODES} 或 both<T> / wcos<N> / wcns<N>(N < 200)/ rise<N> / lrlin_<前几种之一>,收到 {SCHED_MODE!r}"
 _sr_mod.SCHED_MODE = SCHED_MODE
 # λ 调度长度覆盖(第 84 项):lamT=T 时 λ 在前 T 轮线性降到终值 5e-5、之后保持;lr 仍按 max_iter 轮线性。
 # 不给时 LAM_T = None,与之前逐位相同。读法与依据见 sr_jvp.LAM_T 的注释。
@@ -686,7 +691,7 @@ def run_training():
           f"J={physics.J}, V={physics.V}, mu={physics.mu}")
     print(f"[配置] net:     d={net.d}, h={net.h}, Nl={net.Nl}")
     print(f"[配置] 初始化:  embed={INIT_CFG['embed']}, ff={INIT_CFG['ff']}, pos 标准差={INIT_CFG['pos']:g}, "
-          f"LN={INIT_CFG['ln']}, final_ln={INIT_CFG['final_ln']}, pos_spin={INIT_CFG['pos_spin']}, attn_bias={INIT_CFG['attn_bias']}, ln_eps={INIT_CFG['ln_eps']:g}(0 = 跟随写法)" + ("(默认,作者配置 + 现状)" if not _INIT_OVER else f"(读法扫描覆盖 {_INIT_OVER})"))
+          f"LN={INIT_CFG['ln']}, final_ln={INIT_CFG['final_ln']}, pos_spin={INIT_CFG['pos_spin']}, attn_bias={INIT_CFG['attn_bias']}, ln_eps={INIT_CFG['ln_eps']:g}(0 = 跟随写法), softmax={INIT_CFG['softmax']}" + ("(默认,作者配置 + 现状)" if not _INIT_OVER else f"(读法扫描覆盖 {_INIT_OVER})"))
     print(f"[配置] train:   NS={NS}({'命令行' if NS_FROM_CLI else 'hyperpara'}),max_iter={train.max_iter}, "
           f"lr {train.lr_init}→{train.lr_final}, λ {train.diag_shift_init}→{train.diag_shift_final}")
     pre_str = (f"预训练 开启(NS_PRE={NS_PRE}, N_PRE={N_PRE})" if DO_PRETRAIN
@@ -738,7 +743,8 @@ def run_training():
               f"(第 95 项,工程演示,非论文协议)"
               + "".join(f";第 {t} 轮 λ={_sr.schedule(t)[1] * _sr.LAM_SCALE:.2e}" for t in (0, 100, 125, 150, 300, 399)))
     print(f"[配置] 调度:    {_sr.SCHED_MODE}" + {"linear": "(lr、λ 都线性插值,默认)",
-          "geo_lam": "(λ 几何插值、lr 线性,第 58 项读法)", "geo": "(lr、λ 都几何插值,第 58 项读法)"}.get(_sr.SCHED_MODE, "(lr、λ 一起提前走完后保持,第 112 项)")
+          "geo_lam": "(λ 几何插值、lr 线性,第 58 项读法)", "geo": "(lr、λ 都几何插值,第 58 项读法)"}.get(_sr.SCHED_MODE,
+          "(lr 1000 轮线性,λ 提前走完后保持,第 112 项)" if _sr.SCHED_MODE.startswith("lrlin_") else "(lr、λ 一起提前走完后保持,第 112 项)")
           + (f";λ 只在前 {_sr.LAM_T} 轮线性降到终值、之后保持,lr 仍 {train.max_iter} 轮(第 84 项读法)"
              if _sr.LAM_T is not None else "")
           + (f";每步相对降幅封顶 κ = {_sr.LAM_CAP:g}、落到终值后保持(第 86 项,工程演示 / 拟合,非论文协议)"

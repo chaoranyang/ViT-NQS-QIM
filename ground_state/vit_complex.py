@@ -12,17 +12,19 @@ vit_complex.py —— 复数版 ViT 神经量子态前向传播
 关键设计决策:
     1. 【复数参数的存储】所有可训练参数是复数,但以"实部/虚部两个实数数组"nnx.Param 存储,前向时组装成复数(W = W_re + 1j*W_im)。
        原因:整条前向并非全纯——破坏全纯性的是复数 LayerNorm 的 |·|² 方差;去均值、
-       复数 softmax(含 max Re 平移)、log_cosh 的符号分支都不破坏全纯性;JAX 对"实数 → 复数"的函数只按实数意义求导,
+       复数 softmax(默认写法,含 max Re 平移)、log_cosh 的符号分支都不破坏全纯性;JAX 对"实数 → 复数"的函数只按实数意义求导,
        直接把复数参数交给优化器会得到共轭 Wirtinger 梯度,而不是实数偏导。
        实数存储后,梯度是普通实数偏导,S 矩阵、CG 全在实数域,干净可靠。
     
-    2. 【softmax】注意力分数保持复数,不取实部,归一化直接在复数域内完成:
+    2. 【softmax】注意力分数保持复数,不取实部。分母怎么归一化论文没有写,默认写法是我们的读法:
            s_ij = (q_i · k_j)/√d_k                (复数)
            α_ij = exp(s_ij) / Σ_j' exp(s_ij')     (复数权重)
            A_i  = Σ_j α_ij v_j                    (复数)
        权重的模决定"关注多少",相位决定"如何相干叠加",注意力因此能表达干涉效应。
        数值稳定只平移实部: s ← s − max_j(Re s_ij),等价于给该行所有 exp 同乘一个正实常数
        e^{-c},分子分母同步缩放,α 及其相位完全不变;不能减去复数,否则会改变相位。
+       默认写法的分母是复数求和,各项相位相反时会相消到接近 0,权重的模没有上限,训练可能因此发散;
+       开关 softmax=abs 把分母换成恒正的 Σ|exp(s)|(见"读法开关",第 112 项)。
 
     3. 【复数 LayerNorm】分母用"模平方平均"(正实数),除法不改变相位;
        复数 γ 恢复尺度与相位。输出仍是复数,不会被"压平"成实数。
@@ -109,11 +111,16 @@ LECUN_INIT = jax.nn.initializers.lecun_normal()
 #   attn_bias : 0(现状) | 1(每个注意力头一个可学习的复数偏置矩阵 B (h, Np, Np),零初始化,
 #               加在 softmax 之前的分数上:s_ij → s_ij + B_ij。论文没有这一项,属于我们的偏离;
 #               第 70 项,交接文档 66- 第 6.2 节)
+#   softmax : "complex"(现状:α = e^s / Σe^s) | "abs"(α = e^s / Σ|e^s| = softmax(Re s)·e^{i Im s})
+#             论文只画了 softmax,没有写复数分数怎么归一化,两种都是我们的读法(第 112 项)。
+#             数值作用:complex 的分母会相消到接近 0,|α| 无上限;abs 的分母恒正,|α| ≤ 1,相位(干涉)保留。
+#             两者只差每个 (头, query) 的一个复数倍数 Σe^s / Σ|e^s|。参数与初始化完全相同。
 INIT_CFG_DEFAULT = {"embed": "normal0.01", "ff": "normal0.01", "pos": 0.02, "ln": "complex", "final_ln": 0,
-                    "pos_spin": 0, "attn_bias": 0, "ln_eps": 0.0}
+                    "pos_spin": 0, "attn_bias": 0, "ln_eps": 0.0, "softmax": "complex"}
 INIT_CFG = dict(INIT_CFG_DEFAULT)
 _KERNEL_INITS = {"normal0.01": LINEAR_INIT, "lecun": LECUN_INIT}
 _LN_MODES = ("complex", "flax", "reim", "reimh", "white", "reonly")
+_SOFTMAX_MODES = ("complex", "abs")
 
 
 def set_init_cfg(**kw):
@@ -139,6 +146,8 @@ def set_init_cfg(**kw):
         elif key == "ln_eps":
             val = float(val)                    # 0 = 跟随 ln 写法的默认 ε
             assert val >= 0.0, f"ln_eps 不能为负,收到 {val}"
+        elif key == "softmax":
+            assert val in _SOFTMAX_MODES, f"softmax 只能是 {_SOFTMAX_MODES},收到 {val!r}"
         INIT_CFG[key] = val
     return dict(INIT_CFG)
 
@@ -185,6 +194,8 @@ def init_cfg_tag(cfg=None):
         tag += "-iAttnB"
     if float(cfg.get("ln_eps", 0.0)) != INIT_CFG_DEFAULT["ln_eps"]:
         tag += f"-iLnEps{float(cfg['ln_eps']):g}"
+    if cfg.get("softmax", "complex") != INIT_CFG_DEFAULT["softmax"]:
+        tag += "-iSmax" + cfg["softmax"].capitalize()
     return tag
 
 
@@ -208,6 +219,11 @@ def init_cfg_from_npz(d):
     out["pos_spin"] = int(out["pos_spin"])      # 第 66 项之前的文件没有该键,取默认 0
     out["attn_bias"] = int(out["attn_bias"])    # 第 70 项之前的文件没有该键,取默认 0
     out["ln_eps"] = float(out["ln_eps"])        # 第 99 项之前的文件没有该键,取默认 0(ε 跟随 ln 写法)
+    # softmax 开关加入之前,abs 写法是外挂脚本换上去的,只记在 sched_mode 的后缀里;不认出来会用错前向
+    old = str(d["sched_mode"]) if "softmax" not in cfg and "sched_mode" in d.files else ""
+    if old.endswith("_phsoft"):
+        out["softmax"] = "abs"
+    assert not old.endswith("_softre"), "来源用的是 softmax(Re s),正式代码没有这种写法"
     return out
 
 
@@ -396,7 +412,7 @@ class ComplexMultiHeadAttention(nnx.Module):
 
         [Q | K | V] = y @ WQKV                  一个 (d, 3d) 复数投影(含偏置),输出按列三等分
         s_ij = (q_i · k_j)/√dk                  复数分数:不取实部,k 不取共轭
-        α_ij = exp(s_ij) / Σ_j' exp(s_ij')      复数 softmax,权重为复数
+        α_ij = exp(s_ij) / Σ_j' exp(s_ij')      复数 softmax,权重为复数(分母另有 softmax=abs 写法)
         A_i  = Σ_j α_ij v_j                     复数权重混合复数 value
         拼接 h 个头 → 输出投影 WO
 
@@ -414,6 +430,7 @@ class ComplexMultiHeadAttention(nnx.Module):
         # 输出投影 WO 单独为 (d, d):E|W|² = 1/d。偏置全部置零。
         self.WQKV = ComplexDense(d, 3 * d, kernel_init=ATTN_INIT, rngs=rngs)
         self.WO = ComplexDense(d, d, kernel_init=ATTN_INIT, rngs=rngs)
+        self.softmax = INIT_CFG["softmax"]        # 分母写法,构造时读取(见"读法开关")
         # 可选的注意力偏置(INIT_CFG["attn_bias"] = 1,第 70 项;论文没有,属于我们的偏离):
         #   每个头一个复数矩阵 B (h, Np, Np),零初始化 ⇒ 初始前向与默认逐位相同,也不消耗随机 key。
         #   作用:分数 s_ij 原本只能通过 q_i·k_j 依赖构型;B_ij 是不依赖构型、只依赖"哪个 token 看哪个 token"
@@ -440,7 +457,7 @@ class ComplexMultiHeadAttention(nnx.Module):
         v = v.reshape(M, Np, self.h, self.dk).transpose(0, 2, 1, 3)
 
         # ------------------------------------------------------------
-        #   3. 复数 softmax: 分数保持复数,不取实部;归一化在复数域内完成:
+        #   3. 复数 softmax: 分数保持复数,不取实部。默认写法(softmax=complex):
         #
         #       s_ij   = (q_i · k_j) / √d_k              (复数)
         #       α_ij   = exp(s_ij) / Σ_j' exp(s_ij')     (复数权重)
@@ -449,8 +466,9 @@ class ComplexMultiHeadAttention(nnx.Module):
         # 与实数 softmax 的区别:
         #   实数版把分数投影成标量(取实部)后归一化,权重恒正、且总和为 1;
         #   复数版的权重是复数,它的模和相位都携带信息——模决定"关注多少",
-        #   相位决定"如何相干叠加"。这让注意力可以表达干涉效应,
-        #   也是让整个网络更接近全纯函数的关键一环(与全纯 GELU 配套)。
+        #   相位决定"如何相干叠加"。这让注意力可以表达干涉效应。
+        #   分母怎么写论文没有说明;softmax=abs 时分母换成 Σ_j' |exp(s_ij')| = Σ_j' e^{Re s_ij'},
+        #   恒正、不会相消,|α| ≤ 1,相位照样保留(第 112 项)。
         #
         # 数值稳定处理:
         #   exp 对复数会在实部很大时溢出。这里只平移实部的最大值,
@@ -463,7 +481,9 @@ class ComplexMultiHeadAttention(nnx.Module):
             scores = scores + (self.bias_re + 1j * self.bias_im)          # 广播到 M 维
         scores = scores - jnp.max(scores.real, axis=-1, keepdims=True)    # 仅平移实部
         e = jnp.exp(scores)                                              # 复数指数
-        attn = e / jnp.sum(e, axis=-1, keepdims=True)                    # 复数归一化(逐行)
+        # abs:|e^s| 直接写成 e^{Re s},避免对 |·| 求导(在 0 处不可导)
+        den = jnp.exp(scores.real) if self.softmax == "abs" else e
+        attn = e / jnp.sum(den, axis=-1, keepdims=True)                  # 归一化(逐行)
 
         # 复数权重 × 复数 value → 复数输出
         out = jnp.einsum('bhnm,bhmf->bhnf', attn, v)
@@ -923,7 +943,21 @@ if __name__ == '__main__':
     print(f"  attn_bias=1:原有参数逐位相同,多出 {len(extra)} 个零数组共 {2 * h * Np * Np * Nl} 个实参数;"
           f"初始前向与默认逐位相同 {same};改 B 后前向差 {dchg:.2e}")
     assert same and dchg > 1e-6, "attn_bias 的前向检查失败"
+    # softmax = abs(第 112 项):参数逐位相同;单层输出 = 默认写法的权重乘 Σe^s / Σ|e^s| 后再混合 v;|权重| ≤ 1
+    ps = flat(build(softmax="abs"))
+    assert ps.keys() == base.keys() and all(np.array_equal(ps[k], base[k]) for k in base), "softmax=abs 改动了参数"
+    att_c, att_a = build().blocks[0].attn, build(softmax="abs").blocks[0].attn
+    yt = 3.0 * (jax.random.normal(jax.random.PRNGKey(5), (3, Np, d)) + 1j * jax.random.normal(jax.random.PRNGKey(6), (3, Np, d)))
+    q, k_, v = (t.reshape(3, Np, h, d // h).transpose(0, 2, 1, 3) for t in jnp.split(att_c.WQKV(yt), 3, axis=-1))
+    es = jnp.exp(jnp.einsum('bhnf,bhmf->bhnm', q, k_) / jnp.sqrt(d // h))
+    r = jnp.sum(es, -1, keepdims=True) / jnp.sum(jnp.abs(es), -1, keepdims=True)
+    ref = att_c.WO((r * jnp.einsum('bhnm,bhmf->bhnf', es / jnp.sum(es, -1, keepdims=True), v)).transpose(0, 2, 1, 3).reshape(3, Np, d))
+    dref, ddef = float(jnp.max(jnp.abs(att_a(yt) - ref))), float(jnp.max(jnp.abs(att_a(yt) - att_c(yt))))
+    eps = float(jnp.finfo(ref.real.dtype).eps)
+    print(f"  softmax=abs:参数与默认逐位相同;单层输出与 (Σe^s/Σ|e^s|) × 默认权重 最大差 {dref:.1e},与默认写法最大差 {ddef:.1e}")
+    assert dref < 1e4 * eps and ddef > 1e-3, "softmax=abs 的前向检查失败"
     print(f"  文件名后缀示例: {init_cfg_tag(dict(INIT_CFG_DEFAULT, embed='lecun', pos=0.45))!r}、"
+          f"{init_cfg_tag(dict(INIT_CFG_DEFAULT, softmax='abs'))!r}、"
           f"{init_cfg_tag(dict(INIT_CFG_DEFAULT, ln='flax'))!r}、{init_cfg_tag(dict(INIT_CFG_DEFAULT, final_ln=1))!r}、"
           f"{init_cfg_tag(dict(INIT_CFG_DEFAULT, pos_spin=1))!r}、"
           f"{init_cfg_tag(dict(INIT_CFG_DEFAULT, ln='reim'))!r}、{init_cfg_tag(dict(INIT_CFG_DEFAULT, ln='white'))!r}、"
