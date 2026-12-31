@@ -213,7 +213,7 @@ sys.argv = [sys.argv[0]] + _pos_argv
 import sr_jvp as _sr_mod
 SCHED_MODE = _INIT_OVER.pop("sched", "linear")
 assert SCHED_MODE in _sr_mod._SCHED_MODES or _sr_mod.parse_joint_sched(SCHED_MODE) is not None, \
-    f"sched 只能是 {_sr_mod._SCHED_MODES} 或 both<T> / wcos<N> / wcns<N>(N < 200)/ rise<N> / lrlin_<前几种之一>,收到 {SCHED_MODE!r}"
+    f"sched 只能是 {_sr_mod._SCHED_MODES} 或 both<T> / wcos<N> / wcns<N>(N < 200)/ rise<N> / lrlin_<前几种之一>;wcos、wcns 后可加 t<总长>、p<指数>,收到 {SCHED_MODE!r}"
 _sr_mod.SCHED_MODE = SCHED_MODE
 # λ 调度长度覆盖(第 84 项):lamT=T 时 λ 在前 T 轮线性降到终值 5e-5、之后保持;lr 仍按 max_iter 轮线性。
 # 不给时 LAM_T = None,与之前逐位相同。读法与依据见 sr_jvp.LAM_T 的注释。

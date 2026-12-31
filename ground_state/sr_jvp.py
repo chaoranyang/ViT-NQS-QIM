@@ -68,7 +68,7 @@ from flax import nnx
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_matmul_precision", "highest")
 
-import os, sys
+import os, re, sys
 # 公共物理模块(参数、哈密顿量、NO 变换)在仓库根目录的 impurity/ 下,先加进搜索路径才能 import
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "impurity"))
 from hyperpara import train as train_cfg   # 学习率/对角位移调度参数
@@ -129,6 +129,8 @@ _SCHED_MODES = ("linear", "geo_lam", "geo")
 #   "wcnsN"  = 同 wcosN,但 λ 的终值随子空间大小变:max(5e-3 / (NS/256), 5e-4),
 #              256 / 512 / 1024 为 5e-3 / 2.5e-3 / 1.25e-3。NS 由 main_training.py 写入 SCHED_NS;
 #   "riseN"  = 同一函数,总长 200 + N:lr 0 → 0.1 → 1e-3,λ 1e-6 → 1e-3 → 5e-5(先升后降的 warm up)。
+#   "wcosN" / "wcnsN" 后可加 tT、pP(顺序固定,如 wcos50t350p3):T = 总长(默认 400),P = optax 的 exponent(默认 1)。
+#              数值作用:余弦因子变成 c^P,P > 1 时 λ 早降、落地缓,对数坐标下没有那么陡的悬崖。
 #   "lrlin_<λ写法>"(如 lrlin_wcns150):λ 取后一半写法的 λ,lr 换回论文的 max_iter 轮线性 0.1 → 1e-3。
 #              数值作用:只让 λ 提前到终值,lr 仍有 1000 轮可用,后期不会过早冻住。
 # 物理作用:软方向(σ² ≪ λ)的步长 ∝ lr/λ,刚方向(σ² ≫ λ)的步长 ∝ lr。两者一起降时 lr/λ 不会像
@@ -142,11 +144,16 @@ SCHED_NS = None          # 只有 "wcnsN" 用到
 
 def parse_joint_sched(mode):
     """把 "both200" 之类拆成 (名字, 整数);不是第 112 项的写法时返回 None。
-    "lrlin_wcns150" 返回 ("lrlin", "wcns150"):第二项是 λ 用的写法,由 _joint_schedule 再拆一次。"""
+    "lrlin_wcns150" 返回 ("lrlin", "wcns150"):第二项是 λ 用的写法,由 _joint_schedule 再拆一次。
+    带 t / p 后缀的 wcos、wcns 返回 (名字, (N, 总长, 指数))。"""
     if mode.startswith("lrlin_"):
         lam_mode = mode[len("lrlin_"):]
         ok = not lam_mode.startswith("lrlin_") and parse_joint_sched(lam_mode) is not None
         return ("lrlin", lam_mode) if ok else None
+    m = re.fullmatch(r"(wcos|wcns)(\d+)(?:t(\d+))?(?:p(\d+))?", mode)
+    if m and (m[3] or m[4]):
+        n, total, power = int(m[2]), int(m[3] or 400), int(m[4] or 1)
+        return (m[1], (n, total, power)) if 0 < 2 * n < total and power > 0 else None
     name, num = mode[:4], mode[4:]
     if name not in _SCHED_JOINT or not num.isdigit() or int(num) == 0:
         return None
@@ -164,7 +171,8 @@ def _joint_schedule(name, n, it):
         prog = min(it / n, 1.0)
         return (train_cfg.lr_init + (train_cfg.lr_final - train_cfg.lr_init) * prog,
                 train_cfg.diag_shift_init + (train_cfg.diag_shift_final - train_cfg.diag_shift_init) * prog)
-    n_cos = (400 - 2 * n) if name in ("wcos", "wcns") else 200      # 余弦段轮数 = 总长 − 前 n 轮
+    n, total, power = n if isinstance(n, tuple) else (n, 400, 1)
+    n_cos = (total - 2 * n) if name in ("wcos", "wcns") else 200      # 余弦段轮数 = 总长 − 前 n 轮
     out = []
     for v0, v_peak, v_end in _SCHED_JOINT[name]:
         if v_end is None:
@@ -173,7 +181,7 @@ def _joint_schedule(name, n, it):
             out.append(v0 + (v_peak - v0) * it / n)
         else:
             c = 0.5 * (1.0 + np.cos(np.pi * min(it - n, n_cos) / n_cos))
-            out.append(v_end + (v_peak - v_end) * c)
+            out.append(v_end + (v_peak - v_end) * (c if power == 1 else c ** power))
     return tuple(out)
 # λ 调度长度读法(第 84 项):原文 lr 一句写明步数 "optimized over 1000 steps with a linearly decreasing learning rate
 # from 10⁻¹ to 10⁻³",λ 一句 "A linearly decreasing diagonal shift ... starting at 10⁻¹ and reducing to 5 × 10⁻⁵"
