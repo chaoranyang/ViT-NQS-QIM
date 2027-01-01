@@ -95,7 +95,12 @@ _SOLVERS = ("cg", "cg_eig", "exact")
 # 物理作用("rel"):每个参数按它自己的刚度 S_kk 阻尼,有效步长 ∝ 1/(1+λ) 与参数尺度无关;
 # 第 49、50 项中被各向同性 λ·I 压住的软方向(注意力,S_kk 比输入侧小 1e3–1e4 倍)不再被压住。
 REG_MODE = "shift"
-_REG_MODES = ("shift", "scale", "rel")
+_REG_MODES = ("shift", "scale", "rel", "mix")
+# "mix"(第 112 项):S + λ(t)·I + DIAG_SCALE_FIXED·diag(S),即 NetKet SR(diag_shift=λ(t), diag_scale=c),c 为常数。
+#   物理作用:嵌入层与位置编码的 S_kk 比注意力大 1e2–1e4 倍,一步里的非线性也主要来自它们;c·S_kk 只重压这两块,
+#   所以 λ(t) 降到 5e-5 时它们不会突然迈大步,注意力和 FFN 仍能放开。论文只写了 diag shift,这一项是我们加的。
+#   由命令行 reg=mix<c> 设置(如 reg=mix1e-3)。
+DIAG_SCALE_FIXED = 0.0
 REL_DEAD_TOL = 1e-24                       # "rel" 的死方向判据:S_kk ≤ 1e-24 × max S_kk(见模块说明第 3 条)
 DIAG_SHIFT_FIXED = 0.01                    # "scale" 时的常数 ε₂(NetKet SR 的 diag_shift 默认值)
 # λ 整体缩放(第 51 项因果检验):λ(t) = LAM_SCALE × 论文调度。默认 1.0 = 论文调度,行为不变。
@@ -202,6 +207,16 @@ LAM_T = None
 #                 b = 0.9 时第 72 轮落地板;b = 0.9627 ≈ (5e-4)^(1/200) 时第 200 轮落地板。
 # 只与 SCHED_MODE = "linear" 合用,且不能与 LAM_T 同时给(main_training.py 中断言)。由命令行覆盖 lamb=b 设置。
 LAM_B = None
+# 第 112 项:LAM_B 的地板。None(默认)= 论文终值 diag_shift_final(5e-5),与之前逐位相同;
+# "ns" = max(5e-3/(NS/256), 5e-4),与 "wcnsN" 的 λ 终值相同;也可给一个数。由命令行 lamend= 设置。
+# 数值作用:λ 停在 1e-3 量级,一步不会因为 λ 太小而走进非线性区;注意力方向仍能较快收敛。
+LAM_END = None
+
+
+def lam_floor():
+    if LAM_END is None:
+        return train_cfg.diag_shift_final
+    return max(5e-3 / (SCHED_NS / 256), 5e-4) if LAM_END == "ns" else float(LAM_END)
 # 第 86 项【工程演示,拟合,非论文协议】:在 LAM_T 的直线上给"每步相对降幅"封顶 κ。
 #   递推写法 λ_{t+1} = max(λ_t − Δ, (1 − κ)·λ_t, λ_end),Δ = (λ₀ − λ_end)/LAM_T;
 #   闭式:λ_s = Δ/κ(直线的每步相对降幅 Δ/λ 恰好等于 κ 的那一点),t_s = (λ₀ − λ_s)/Δ;
@@ -330,7 +345,7 @@ def schedule(it):
                     lam_lin = max(lam_s * (1.0 - LAM_CAP) ** (it - t_s), l1)
         if LAM_B is not None:
             # 第 85 项:引文 [10] 原式 λ = max(λ₀·bᵗ, λ_min);lr 不受影响
-            lam_lin = max(train_cfg.diag_shift_init * LAM_B ** it, train_cfg.diag_shift_final)
+            lam_lin = max(train_cfg.diag_shift_init * LAM_B ** it, lam_floor())
         if LAM_DROP is not None:
             # 第 95 项:线性调度之上再乘 g(it),第 t0–t1 轮对数线性降到 factor 倍;lr 不受影响
             lam_lin = lam_lin * lam_drop_factor(it)
@@ -874,6 +889,13 @@ def sr_update(model, S, Se_idx, x_S, logpsi_se, it, timers=None, ops=None, value
             x0 = x0 * D
             shift = lam
             n_dead = int(dead.sum())
+        elif REG_MODE == "mix":
+            # 换元 x̂ = D x,D_k = √(λ + c·S_kk):(S + D²) x = f ⇔ (ÔᵀÔ + 1·I) x̂ = D⁻¹f,Ô = O D⁻¹,所以 shift = 1
+            D = np.sqrt(lam + DIAG_SCALE_FIXED * np.sum(O_flat ** 2, axis=0))    # (P,),≥ √λ > 0,没有死方向问题
+            O_solve = O_flat / D[None, :]
+            f_solve = f / D
+            x0 = x0 * D
+            shift = 1.0
         elif REG_MODE == "shift":
             D = None
             O_solve, f_solve, shift = O_flat, f, lam

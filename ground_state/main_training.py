@@ -231,6 +231,10 @@ if LAM_B is not None:
     assert LAM_T is None, "lamb 与 lamT 不能同时给"
     assert 0.0 < LAM_B < 1.0, f"lamb 须在 (0, 1) 内,收到 {LAM_B}"
     _sr_mod.LAM_B = LAM_B
+# 第 112 项:lamend=ns(随 NS 变的终值,同 sched 的 wcnsN)或一个数,替换 lamb 的地板 5e-5;只与 lamb 合用。不给时与之前逐位相同。
+LAM_END = _INIT_OVER.pop("lamend", None)
+assert LAM_END is None or LAM_B is not None, "lamend 只与 lamb 合用"
+_sr_mod.LAM_END = LAM_END
 # 第 86 项【工程演示,拟合】:lamcap=κ 给 lamT 的直线加"每步相对降幅 ≤ κ"的封顶;不给时 LAM_CAP = None,与之前逐位相同。
 _LAMCAP_ARG = _INIT_OVER.pop("lamcap", None)
 LAM_CAP = float(_LAMCAP_ARG) if _LAMCAP_ARG is not None else None
@@ -245,7 +249,12 @@ assert SR_WEIGHT in _sr_mod._SR_WEIGHTS, f"sr_w 只能是 {_sr_mod._SR_WEIGHTS},
 _sr_mod.SR_WEIGHT = SR_WEIGHT
 # 正则读法覆盖(第 79 项):reg=shift(默认,S + λI)/ scale(第 45 项,NetKet diag_scale + ε₂ 底)/
 # rel(引文 [10] 原式 S + λ·diag S)。不给时 REG_MODE = "shift",与之前逐位相同。
+# mix<c>(第 112 项):S + λ(t)·I + c·diag S,c 为常数,如 reg=mix1e-3(NetKet 的 diag_shift 与 diag_scale 同时用)。
 REG_MODE = _INIT_OVER.pop("reg", "shift")
+if REG_MODE.startswith("mix"):
+    _sr_mod.DIAG_SCALE_FIXED = float(REG_MODE[3:])
+    assert 0.0 < _sr_mod.DIAG_SCALE_FIXED < 1.0, f"mix 的系数须在 (0, 1) 内,收到 {REG_MODE!r}"
+    REG_MODE = "mix"
 assert REG_MODE in _sr_mod._REG_MODES, f"reg 只能是 {_sr_mod._REG_MODES},收到 {REG_MODE!r}"
 _sr_mod.REG_MODE = REG_MODE
 # 力向量系数覆盖(第 82 项):force=2(默认,NetKet ≥ 3.12)/ 1(NetKet ≤ 3.11 对复参数不乘 2,论文 Eq. S5 字面)。
@@ -650,10 +659,11 @@ def run_training():
         name_tag += f"-cap{LAM_CAP:g}"        # 第 86 项(工程演示):每步相对降幅封顶 κ
     if LAM_B is not None:
         name_tag += f"-lamb{LAM_B:g}"         # 第 85 项:λ = max(λ₀·bᵗ, λ_min)(引文 [10] 原式)
+        name_tag += f"-end{LAM_END}" if LAM_END is not None else ""    # 第 112 项:λ 的地板
     if SR_WEIGHT != "p":
         name_tag += "-srwUnif"                # 第 73 项:SR 对 S 等权
     if REG_MODE != "shift":
-        name_tag += {"scale": "-regScale", "rel": "-regRel"}[REG_MODE]   # 第 79 项:正则读法
+        name_tag += {"scale": "-regScale", "rel": "-regRel", "mix": f"-regMix{_sr_mod.DIAG_SCALE_FIXED:g}"}[REG_MODE]   # 第 79 项:正则读法
     if TRACE:
         name_tag += "-trace"                  # 第 63 项:逐轮换入追踪(只读诊断)
     if S0_MODE == "grow":
@@ -707,7 +717,8 @@ def run_training():
     import sr_jvp as _sr
     reg_str = {"shift": "S + λ·I(diag_shift=λ)",
                "scale": f"S + λ·diag(S) + {_sr.DIAG_SHIFT_FIXED}·I(diag_scale=λ)",
-               "rel": "S + λ·diag(S)(纯相对正则,引文 [10] 原式,第 79 项)"}[_sr.REG_MODE]
+               "rel": "S + λ·diag(S)(纯相对正则,引文 [10] 原式,第 79 项)",
+               "mix": f"S + λ·I + {_sr.DIAG_SCALE_FIXED:g}·diag(S)(第 112 项,后一项是我们加的)"}[_sr.REG_MODE]
     print(f"[配置] SR:      正则 {reg_str};CG {'热启动' if _sr.CG_WARM_START else '冷启动 x0=0'};"
           f"λ 缩放 LAM_SCALE = {_sr.LAM_SCALE:g}{'(论文调度)' if _sr.LAM_SCALE == 1.0 else '(诊断,偏离论文)'};"
           f"力向量 E_loc = {_sr.ELOC_MODE}{ {'full': '(含 leak,论文写法)', 'grad': '(第 103 项读法 C:含 leak 的 E_θ 的精确梯度,含 S 外邻居振幅的导数;读数 E_θ)'}.get(_sr.ELOC_MODE, '(只用 S 内 = 无 leak,E_S 严格梯度;读数 E / rel 为 E_S)')};"
@@ -877,10 +888,12 @@ def run_training():
             init_cfg=_vc.init_cfg_to_str(),             # 第 56 项:初始化 / 归一化读法(JSON)
             sched_mode=SCHED_MODE,                      # 第 58 项:调度读法
             lam_T=LAM_T if LAM_T is not None else -1,   # 第 84 项:λ 调度长度(−1 = 与 lr 同为 max_iter 轮)
+            lam_end=str(LAM_END),                       # 第 112 项:lamb 的地板(None = 5e-5)
             lam_b=LAM_B if LAM_B is not None else -1.0, # 第 85 项:[10] 式 λ = max(λ₀·bᵗ, λ_min) 的 b(−1 = 不用)
             lam_cap=LAM_CAP if LAM_CAP is not None else -1.0,  # 第 86 项(工程演示):每步相对降幅封顶 κ(−1 = 不封顶)
             sr_weight=SR_WEIGHT,                        # 第 73 项:SR 求和权重
             reg_mode=REG_MODE,                          # 第 79 项:正则读法
+            diag_scale=_sr_mod.DIAG_SCALE_FIXED,        # 第 112 项:reg=mix 的常数 c(0 = 不用)
             jw_order=JW_ORDER,                          # 第 80 项:JW 线性序(site = 第 80 项之前的全部 run)
             no_gauge=NO_GAUGE,                          # 第 90 项:NO 轨道规范(G0 = 第 90 项之前的全部 run)
             force_coef=FORCE_COEF,                      # 第 82 项:力向量系数(2.0 = 第 82 项之前的全部 run)
